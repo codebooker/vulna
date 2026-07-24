@@ -268,7 +268,7 @@ async function request<T>(
 
 async function collectPages<T>(loadPage: (offset: number) => Promise<Page<T>>): Promise<Page<T>> {
   const items: T[] = [];
-  let total = 0;
+  let total: number;
   let offset = 0;
   do {
     const page = await loadPage(offset);
@@ -1828,7 +1828,7 @@ export const api = {
     // must not download the entire findings corpus into one browser tab.
     const maxItems = 1000;
     let offset = 0;
-    let total = 0;
+    let total: number;
     do {
       const limit = Math.min(pageSize, maxItems - items.length);
       const page = await request<FindingPage<Finding>>(
