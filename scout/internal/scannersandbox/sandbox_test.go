@@ -3,6 +3,7 @@ package scannersandbox
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -44,5 +45,48 @@ func TestPrepareWorkspaceSeedsPackagedNucleiIgnore(t *testing.T) {
 	}
 	if info.Mode().Perm() != 0o600 {
 		t.Fatalf("ignore policy mode = %o, want 600", info.Mode().Perm())
+	}
+}
+
+func TestWorkspaceProvidesDisposableJavaPreferences(t *testing.T) {
+	workspace := t.TempDir()
+	if err := prepareWorkspace(workspace); err != nil {
+		t.Fatal(err)
+	}
+	userRoot := filepath.Join(workspace, "home", ".java", ".userPrefs")
+	systemRoot := filepath.Join(workspace, "home", ".java", ".systemPrefs")
+	for _, root := range []string{userRoot, systemRoot} {
+		info, err := os.Stat(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !info.IsDir() || info.Mode().Perm() != 0o700 {
+			t.Fatalf("Java preferences root %q mode = %v, want directory 0700", root, info.Mode())
+		}
+	}
+
+	environment := sandboxEnvironment(
+		[]string{"PATH=/usr/bin", "HOME=/var/lib/vulna", "JAVA_TOOL_OPTIONS=-Xmx512m"},
+		workspace,
+	)
+	javaOptions := environmentValue(environment, "JAVA_TOOL_OPTIONS")
+	for _, want := range []string{
+		"-Xmx512m",
+		"-Duser.home=" + filepath.Join(workspace, "home"),
+		"-Djava.util.prefs.userRoot=" + userRoot,
+		"-Djava.util.prefs.systemRoot=" + systemRoot,
+	} {
+		if !strings.Contains(javaOptions, want) {
+			t.Errorf("JAVA_TOOL_OPTIONS missing %q: %q", want, javaOptions)
+		}
+	}
+	count := 0
+	for _, entry := range environment {
+		if strings.HasPrefix(entry, "JAVA_TOOL_OPTIONS=") {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("JAVA_TOOL_OPTIONS entries = %d, want 1: %v", count, environment)
 	}
 }
