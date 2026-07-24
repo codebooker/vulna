@@ -38,6 +38,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Sandboxed ZAP runs now receive an explicit disposable home directory, allowing
   passive web analysis to write runtime state without exposing Scout identity or
   weakening the read-only container and Landlock boundary.
+- Java preferences now use disposable writable roots inside each scanner
+  workspace. Passive ZAP keeps a valid partial report when individual discovered
+  endpoints time out, reset, or refuse a connection; missing or malformed
+  reports, timeouts, startup failures, and limited-active errors remain fatal.
 - Nuclei now retains the template pack's upstream ignore policy inside each
   disposable config tree, applies signed concurrency/rate limits plus bounded
   retry behavior, and reports signal termination accurately instead of the

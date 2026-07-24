@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"testing"
 	"time"
 
@@ -194,6 +195,86 @@ printf '{"site":[]}' > "$(dirname "$plan")/zap-report.json"
 	}
 	if string(out) != `{"site":[]}` {
 		t.Fatalf("report = %q", out)
+	}
+}
+
+func writeFakeZapResult(t *testing.T, report string, exitCode int) string {
+	t.Helper()
+	binary := filepath.Join(t.TempDir(), "fake-zap")
+	script := `#!/bin/sh
+plan=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -autorun) plan="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+cat > "$(dirname "$plan")/zap-report.json" <<'REPORT_EOF'
+` + report + `
+REPORT_EOF
+echo 'Job spider failed to access URL http://10.20.0.5:80 : Read timed out' >&2
+exit ` + strconv.Itoa(exitCode) + `
+`
+	if err := os.WriteFile(binary, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return binary
+}
+
+func TestPassiveRunKeepsValidReportWhenEndpointsFail(t *testing.T) {
+	t.Setenv("VULNA_SCANNER_SANDBOX_HELPER", "")
+	report := `{"site":[]}`
+	w := &Worker{Binary: writeFakeZapResult(t, report, 1)}
+	cfg := map[string]any{
+		"profile": ProfilePassiveBaseline, "start_urls": []any{"http://10.20.0.5/"},
+	}
+	out, err := w.Run(context.Background(), zapJob(cfg, []string{"10.20.0.5"}))
+	if err != nil {
+		t.Fatalf("passive report with endpoint errors should remain usable: %v", err)
+	}
+	if string(out) != report+"\n" {
+		t.Fatalf("report = %q, want %q", out, report)
+	}
+}
+
+func TestLimitedActiveRunRetainsFatalScannerErrors(t *testing.T) {
+	t.Setenv("VULNA_SCANNER_SANDBOX_HELPER", "")
+	w := &Worker{Binary: writeFakeZapResult(t, `{"site":[]}`, 1)}
+	cfg := map[string]any{
+		"profile": ProfileLimitedActive, "start_urls": []any{"http://10.20.0.5/"},
+	}
+	out, err := w.Run(context.Background(), zapJob(cfg, []string{"10.20.0.5"}))
+	if err == nil {
+		t.Fatal("limited-active ZAP error must remain fatal")
+	}
+	if len(out) == 0 {
+		t.Fatal("partial active report should remain available for ingestion")
+	}
+}
+
+func TestPassiveRunRejectsMalformedPartialReport(t *testing.T) {
+	t.Setenv("VULNA_SCANNER_SANDBOX_HELPER", "")
+	w := &Worker{Binary: writeFakeZapResult(t, `{"site":`, 1)}
+	cfg := map[string]any{
+		"profile": ProfilePassiveBaseline, "start_urls": []any{"http://10.20.0.5/"},
+	}
+	if _, err := w.Run(
+		context.Background(), zapJob(cfg, []string{"10.20.0.5"}),
+	); err == nil {
+		t.Fatal("malformed passive report must not turn a scanner error into success")
+	}
+}
+
+func TestRunRejectsMalformedReportOnCleanExit(t *testing.T) {
+	t.Setenv("VULNA_SCANNER_SANDBOX_HELPER", "")
+	w := &Worker{Binary: writeFakeZapResult(t, `null`, 0)}
+	cfg := map[string]any{
+		"profile": ProfilePassiveBaseline, "start_urls": []any{"http://10.20.0.5/"},
+	}
+	if _, err := w.Run(
+		context.Background(), zapJob(cfg, []string{"10.20.0.5"}),
+	); err == nil {
+		t.Fatal("clean process exit with a malformed report must fail")
 	}
 }
 

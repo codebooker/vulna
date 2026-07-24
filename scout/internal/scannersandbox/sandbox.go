@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 )
 
 const workspaceEnv = "VULNA_SCANNER_WORKSPACE"
@@ -105,7 +106,14 @@ func validateWorkspace(path string) (string, error) {
 }
 
 func prepareWorkspace(workspace string) error {
-	for _, name := range []string{"home", "tmp", ".config", ".cache"} {
+	for _, name := range []string{
+		"home",
+		"home/.java/.userPrefs",
+		"home/.java/.systemPrefs",
+		"tmp",
+		".config",
+		".cache",
+	} {
 		if err := os.MkdirAll(filepath.Join(workspace, name), 0o700); err != nil {
 			return err
 		}
@@ -182,8 +190,19 @@ func copyTree(source, destination string) error {
 }
 
 func sandboxEnvironment(environment []string, workspace string) []string {
+	javaOptions := strings.TrimSpace(environmentValue(environment, "JAVA_TOOL_OPTIONS"))
+	if javaOptions != "" {
+		javaOptions += " "
+	}
+	javaOptions += fmt.Sprintf(
+		"-Duser.home=%s -Djava.util.prefs.userRoot=%s -Djava.util.prefs.systemRoot=%s",
+		filepath.Join(workspace, "home"),
+		filepath.Join(workspace, "home", ".java", ".userPrefs"),
+		filepath.Join(workspace, "home", ".java", ".systemPrefs"),
+	)
 	overrides := map[string]string{
 		"HOME":               filepath.Join(workspace, "home"),
+		"JAVA_TOOL_OPTIONS":  javaOptions,
 		"TMPDIR":             filepath.Join(workspace, "tmp"),
 		"XDG_CONFIG_HOME":    filepath.Join(workspace, ".config"),
 		"XDG_CACHE_HOME":     filepath.Join(workspace, ".cache"),
@@ -200,6 +219,16 @@ func sandboxEnvironment(environment []string, workspace string) []string {
 		result = append(result, key+"="+value)
 	}
 	return result
+}
+
+func environmentValue(environment []string, wanted string) string {
+	for _, entry := range environment {
+		key, value, ok := splitEnvironment(entry)
+		if ok && key == wanted {
+			return value
+		}
+	}
+	return ""
 }
 
 func splitEnvironment(entry string) (string, string, bool) {

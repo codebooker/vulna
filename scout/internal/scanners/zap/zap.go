@@ -3,7 +3,9 @@ package zap
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"log"
 	"net/netip"
 	"net/url"
 	"os"
@@ -154,7 +156,21 @@ func (w *Worker) Run(ctx context.Context, job *policy.Job) ([]byte, error) {
 	if runCtx.Err() != nil {
 		return data, runCtx.Err()
 	}
+	validReport := validJSONReport(data)
 	if runErr != nil {
+		if scope.Profile == ProfilePassiveBaseline && validReport {
+			// Passive web discovery is best-effort across runtime-derived
+			// endpoints. A service can close, reset, or become unreachable after
+			// Nmap found it; ZAP reports those spider conditions as automation
+			// errors even when the generated report is complete and ingestible.
+			// Keep the evidence and do not fail the whole assessment.
+			log.Printf(
+				"zap passive scan completed with recoverable endpoint errors: %v: %s",
+				runErr,
+				processutil.BoundedDiagnostic(stderr.String(), diagnosticOutputRunes),
+			)
+			return data, nil
+		}
 		return data, fmt.Errorf(
 			"zap failed: %v: %s",
 			runErr,
@@ -168,7 +184,18 @@ func (w *Worker) Run(ctx context.Context, job *policy.Job) ([]byte, error) {
 			processutil.BoundedDiagnostic(stderr.String(), diagnosticOutputRunes),
 		)
 	}
+	if !validReport {
+		return nil, fmt.Errorf("zap produced a malformed JSON report")
+	}
 	return data, nil
+}
+
+func validJSONReport(data []byte) bool {
+	if len(data) == 0 {
+		return false
+	}
+	var report map[string]json.RawMessage
+	return json.Unmarshal(data, &report) == nil && report != nil
 }
 
 func cloneConfig(cfg map[string]any) map[string]any {
