@@ -482,6 +482,10 @@ async def enroll_probe(
         id=probe_id,
         organization_id=token.organization_id,
         site_id=token.site_id,
+        # The kind is fixed by the token the administrator minted, never chosen by
+        # the enrolling endpoint, so an installer cannot ask to become a
+        # network-scoped Scout.
+        kind=token.probe_kind,
         name=token.probe_name,
         description=token.description,
         status=ProbeStatus.ENROLLED if token.auto_approve else ProbeStatus.PENDING_ENROLLMENT,

@@ -21,7 +21,7 @@ from app.auth.dependencies import CurrentUser, require_permission
 from app.auth.site_scope import site_scope_clause
 from app.core.config import Settings, get_settings
 from app.db.session import get_session
-from app.models.enums import ProbeStatus
+from app.models.enums import ProbeKind, ProbeStatus
 from app.models.organization import Organization
 from app.models.probe import Probe
 from app.models.user import User
@@ -240,6 +240,10 @@ async def network_candidates(
                     current_user, Probe.site_id, permission_key="onboarding.read"
                 ),
                 Probe.status == ProbeStatus.ENROLLED,
+                # Candidates are ranges a Scout could be authorized to assess. An
+                # agent only ever sees its own host's networks, which are not
+                # scope suggestions.
+                Probe.kind == ProbeKind.SCOUT,
             )
         )
         probe = result.scalars().first()

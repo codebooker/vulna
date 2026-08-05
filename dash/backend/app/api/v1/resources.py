@@ -26,6 +26,7 @@ from app.auth.dependencies import CurrentUser, require_permission
 from app.core.config import Settings, get_settings
 from app.db.session import get_session
 from app.models.audit import AuditEvent
+from app.models.enums import ProbeKind
 from app.models.probe import Probe
 from app.models.user import User
 from app.services import resources as res
@@ -67,7 +68,12 @@ async def resource_profile(
     are still applied from signed local policy at run time."""
     probe = await session.scalar(
         select(Probe)
-        .where(Probe.organization_id == current_user.organization_id)
+        .where(
+            Probe.organization_id == current_user.organization_id,
+            # Scanner resource planning describes a Scout's host. A workstation
+            # running an agent would otherwise skew the plan for the whole org.
+            Probe.kind == ProbeKind.SCOUT,
+        )
         .order_by(desc(Probe.last_seen_at))
         .limit(1)
     )

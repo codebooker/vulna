@@ -1,9 +1,16 @@
-"""VulnaScout probe model (build plan Section 9.3).
+"""Probe model for enrolled endpoints (build plan Section 9.3).
 
-A probe is a remote assessment appliance enrolled to a site. It authenticates
-to the orchestrator with a client certificate (mutual TLS); the certificate
-fingerprint is the probe's stable network identity. Live connectivity is derived
-from ``last_seen_at`` rather than stored.
+A probe is an endpoint enrolled to a site. It authenticates to the orchestrator
+with a client certificate (mutual TLS); the certificate fingerprint is the
+probe's stable network identity. Live connectivity is derived from
+``last_seen_at`` rather than stored.
+
+Two kinds share this record because they share an identity, transport, and job
+lifecycle, but their authority models are deliberately disjoint — see
+:class:`app.models.enums.ProbeKind`. A ``scout`` assesses approved network
+ranges; an ``agent`` inventories only the host it runs on and holds no network
+scope. Nothing may infer the distinction from capabilities or naming: ``kind``
+is the single discriminator.
 """
 
 from __future__ import annotations
@@ -17,11 +24,11 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
 from app.db.mixins import TimestampMixin, UUIDPrimaryKeyMixin
-from app.models.enums import ProbeStatus
+from app.models.enums import ProbeKind, ProbeStatus
 
 
 class Probe(UUIDPrimaryKeyMixin, TimestampMixin, Base):
-    """A remote VulnaScout appliance."""
+    """An enrolled VulnaScout appliance or VulnaAgent host."""
 
     __tablename__ = "probes"
 
@@ -30,6 +37,16 @@ class Probe(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
     site_id: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("sites.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    # Defaults to SCOUT so every pre-existing probe keeps exactly the authority
+    # it already had; only an explicitly agent-kind enrollment gets the
+    # self-scoped model.
+    kind: Mapped[ProbeKind] = mapped_column(
+        Enum(ProbeKind, native_enum=False, length=16, validate_strings=True),
+        nullable=False,
+        default=ProbeKind.SCOUT,
+        server_default=ProbeKind.SCOUT.value,
+        index=True,
     )
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     description: Mapped[str | None] = mapped_column(String(1024), nullable=True)

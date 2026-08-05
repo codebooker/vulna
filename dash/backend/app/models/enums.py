@@ -110,6 +110,22 @@ class ActorType(StrEnum):
     SERVICE_ACCOUNT = "service_account"
 
 
+class ProbeKind(StrEnum):
+    """What a probe *is*, which decides what it may ever be authorized to do.
+
+    A ``SCOUT`` assesses a network: its authority is a set of approved CIDRs and
+    it may run the scanner plugins. An ``AGENT`` runs on the single host it
+    inventories: it has no network scope at all, its only legitimate target is
+    itself, and it must never receive a network scanner or a credential envelope.
+    Because those two authority models are mutually exclusive, the kind is the
+    discriminator every scope decision keys on rather than something inferred
+    from capabilities or naming.
+    """
+
+    SCOUT = "scout"
+    AGENT = "agent"
+
+
 class ProbeStatus(StrEnum):
     """Administrative lifecycle state of a VulnaScout (build plan Section 9.3).
 

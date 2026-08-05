@@ -10,11 +10,12 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, String
+from sqlalchemy import Boolean, DateTime, Enum, ForeignKey, String
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
 from app.db.mixins import CreatedAtMixin, UUIDPrimaryKeyMixin
+from app.models.enums import ProbeKind
 
 
 class EnrollmentToken(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
@@ -35,6 +36,15 @@ class EnrollmentToken(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
     # Suggested probe identity, applied when the token is consumed.
     probe_name: Mapped[str] = mapped_column(String(255), nullable=False)
     description: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+    # The kind of probe this token may enroll. A token cannot be redeemed for a
+    # different kind than the administrator minted it for, so an agent installer
+    # can never produce a network-scoped Scout.
+    probe_kind: Mapped[ProbeKind] = mapped_column(
+        Enum(ProbeKind, native_enum=False, length=16, validate_strings=True),
+        nullable=False,
+        default=ProbeKind.SCOUT,
+        server_default=ProbeKind.SCOUT.value,
+    )
 
     # Auto-approve the resulting probe on enrollment (the internal single-host
     # local Scout). Never set for admin-minted tokens; the enrolled Scout still
