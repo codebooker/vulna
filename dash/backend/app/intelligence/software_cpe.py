@@ -139,6 +139,26 @@ _PRODUCT_ALIASES: dict[str, str] = {
 }
 _MINIMUM_CANDIDATE_LENGTH = 3
 
+# CPE parts. An operating system is indexed under "o" and an application under
+# "a"; claiming the wrong one matches nothing rather than matching loosely.
+PART_APPLICATION = "a"
+PART_OPERATING_SYSTEM = "o"
+
+# The vendor for every Windows product, used to reject a same-named product from
+# another vendor.
+MICROSOFT_VENDOR = "microsoft"
+
+
+def _strip_display_noise(name: str) -> str:
+    """Remove parenthesized trailers and fold case and whitespace.
+
+    Shared by product and operating-system normalization. It stops short of
+    dropping trailing numbers, because whether a trailing number is a version or
+    part of the identity depends on what is being named.
+    """
+    text = _PARENTHESIZED.sub(" ", name)
+    return _WHITESPACE.sub(" ", text).strip().casefold()
+
 
 def normalize_display_name(name: str) -> str:
     """Reduce a vendor display name to its stable product portion.
@@ -147,9 +167,7 @@ def normalize_display_name(name: str) -> str:
     version-like tokens, both of which change between releases of the same
     product and would otherwise defeat any lookup.
     """
-    text = _PARENTHESIZED.sub(" ", name)
-    text = _WHITESPACE.sub(" ", text).strip().casefold()
-    tokens = text.split(" ")
+    tokens = _strip_display_noise(name).split(" ")
     # Drop trailing version-ish tokens ("7-zip 23.01", "firefox 121.0"). Only
     # trailing ones: a digit run inside the name is often part of the identity
     # ("visual c++ 2015-2022 redistributable", "python 3").
@@ -219,11 +237,102 @@ def candidate_products(name: str, publisher: str | None = None) -> list[str]:
     return [c for c in candidates if c not in _GENERIC_PRODUCT_TOKENS]
 
 
-def synthesize_cpe(vendor: str, product: str, version: str | None = None) -> str:
-    """Build the CPE 2.3 application URI that identifies an installed package.
+def synthesize_cpe(
+    vendor: str, product: str, version: str | None = None, *, part: str = PART_APPLICATION
+) -> str:
+    """Build the CPE 2.3 URI that identifies installed software.
 
     Supplying this to :func:`app.intelligence.matching.match_confidence` is what
     makes the vendor authoritative: a CVE indexed under the same product but a
-    different vendor is rejected instead of reported.
+    different vendor is rejected instead of reported. The part matters as much —
+    an operating system is indexed under ``o``, and matching would silently find
+    nothing if it were claimed as an application.
     """
-    return f"cpe:2.3:a:{vendor}:{product}:{version or '*'}:*:*:*:*:*:*:*"
+    return f"cpe:2.3:{part}:{vendor}:{product}:{version or '*'}:*:*:*:*:*:*:*"
+
+
+# Edition words distinguish a licence, not a vulnerability: Windows 11 Pro and
+# Windows 11 Home share a build and share its CVEs. CPE product names carry the
+# release ("windows_11_23h2"), never the edition.
+_WINDOWS_EDITIONS = frozenset(
+    {
+        "home",
+        "pro",
+        "professional",
+        "enterprise",
+        "education",
+        "ultimate",
+        "starter",
+        "business",
+        "workstation",
+        "workstations",
+        "n",
+        "kn",
+        "single",
+        "language",
+        "core",
+        "s",
+        "iot",
+        "ltsc",
+        "ltsb",
+        "datacenter",
+        "standard",
+        "essentials",
+        "foundation",
+        "hyper-v",
+        "for",
+        "and",
+        "the",
+        "edition",
+        "x64",
+        "x86",
+        "64-bit",
+        "32-bit",
+        "microsoft",
+    }
+)
+# A Windows feature release, e.g. "23H2" or "1809".
+_WINDOWS_RELEASE = re.compile(r"^(?:\d{2}h[12]|\d{4})$")
+
+
+def windows_os_candidates(name: str) -> list[str]:
+    """Candidate CPE product tokens for a reported Windows OS name, specific first.
+
+    ``"Windows 11 Pro 23H2"`` yields ``windows_11_23h2`` then ``windows_11``: the
+    release-qualified product when NVD indexes one, and the bare product
+    otherwise. Editions are dropped because they do not affect exposure.
+
+    Returns an empty list for anything that does not look like Windows. Guessing a
+    product for an unrecognized OS string would attribute another platform's
+    vulnerabilities to this host.
+    """
+    # Not normalize_display_name: that drops a trailing number as a version, and
+    # for an OS the trailing number is often the identity ("Windows Server 2022").
+    normalized = _strip_display_noise(name)
+    if not normalized.startswith("windows"):
+        return []
+
+    tokens = [t for t in normalized.split(" ") if t and t not in _WINDOWS_EDITIONS]
+    if not tokens:
+        return []
+
+    release = ""
+    if _WINDOWS_RELEASE.match(tokens[-1]) and len(tokens) > 1:
+        # Only a trailing token is a release. "Windows Server 2022" ends in what
+        # looks like one but is part of the product identity, so the base product
+        # below keeps it either way.
+        release = tokens[-1]
+        base_tokens = tokens[:-1]
+    else:
+        base_tokens = tokens
+
+    base = "_".join(base_tokens)
+    candidates: list[str] = []
+    if release and base:
+        candidates.append(f"{base}_{release}")
+    if base:
+        candidates.append(base)
+    # "Windows Server 2022" reduces to windows_server_2022 via the base path, but
+    # a release-stripped "windows_server" would match every Server CVE ever
+    # published, so never offer it alone.
+    return [c for c in candidates if c != "windows_server"]

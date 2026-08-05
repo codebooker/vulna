@@ -103,7 +103,10 @@ from app.services.scan_observability import (
     sanitize_label,
 )
 from app.services.signing import document_hash, get_signer
-from app.services.software_correlation import correlate_asset_software
+from app.services.software_correlation import (
+    correlate_asset_software,
+    correlate_operating_system,
+)
 from app.services.software_inventory import SoftwareInventoryError, ingest_inventory
 from app.services.testssl_parser import TestsslParseError, parse_testssl_json
 from app.services.zap_parser import ZapParseError, parse_zap_json
@@ -1790,8 +1793,16 @@ async def upload_job_results(
                 organization_id=job.organization_id,
                 asset_id=job.asset_id,
             )
+            # The operating system is correlated from the same observation. An
+            # unpatched OS is usually the most exposed thing on an endpoint, and it
+            # is not a package, so it would otherwise go unreported.
+            os_findings = await correlate_operating_system(
+                session,
+                name=inventory.operating_system_name,
+                version=inventory.operating_system_version,
+            )
             findings = await ingest_findings(
-                session, job=job, parsed=correlation.findings, now=now
+                session, job=job, parsed=correlation.findings + os_findings, now=now
             )
             result = ResultIngestSummary(
                 packages_seen=inventory.packages_seen,

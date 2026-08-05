@@ -29,9 +29,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.intelligence.matching import match_confidence
 from app.intelligence.software_cpe import (
+    MICROSOFT_VENDOR,
+    PART_OPERATING_SYSTEM,
     candidate_products,
     publisher_vendors,
     synthesize_cpe,
+    windows_os_candidates,
 )
 from app.models.cve import CveProductIndex, CveRecord
 from app.models.enums import FindingType, MatchConfidence
@@ -226,6 +229,92 @@ async def correlate_software_items(
                 summary.findings.append(_finding_from_cve(cve, item, resolved, confidence))
 
     return summary
+
+
+def _finding_from_os_cve(
+    cve: CveRecord,
+    name: str,
+    version: str,
+    product: str,
+    confidence: MatchConfidence,
+) -> ParsedFinding:
+    score, vector = best_cvss(cve)
+    return ParsedFinding(
+        scanner=SCANNER_NAME,
+        # Scoped to the operating system rather than a package, so an OS finding
+        # and a package finding for the same CVE stay distinct.
+        weakness_key=f"os|{product}|{cve.cve_id}",
+        # An affected build is an unapplied security update, which is what this
+        # finding type has always meant.
+        finding_type=FindingType.MISSING_PATCH,
+        title=f"{cve.cve_id} affects {name} {version}".strip(),
+        severity=severity_from_score(score),
+        target_ip=None,
+        port=None,
+        description=cve.description,
+        cvss_score=score,
+        cvss_vector=vector,
+        cve_ids=[cve.cve_id],
+        cwe_ids=list(cve.cwe_ids_json),
+        references=list(cve.references_json),
+        remediation=(
+            f"Apply the Microsoft security update that resolves {cve.cve_id}. "
+            f"The reported build is {version}; the update raises it past the "
+            "affected range. Review the linked advisory for the specific update."
+        ),
+        confidence=CONFIDENCE_SCORE[confidence],
+        evidence={
+            "operating_system": name,
+            "reported_build": version,
+            "matched_product": product,
+            "matched_vendor": MICROSOFT_VENDOR,
+            "match_confidence": confidence.value,
+            "source": "operating-system build correlation",
+        },
+    )
+
+
+async def correlate_operating_system(
+    session: AsyncSession,
+    *,
+    name: str | None,
+    version: str | None,
+) -> list[ParsedFinding]:
+    """Emit findings for CVEs affecting the reported operating-system build.
+
+    This is what makes an unpatched Windows host visible. The build revision is
+    the only thing that separates a patched release from an unpatched one, so a
+    version without it correlates nothing rather than matching the whole release.
+
+    Only Windows is resolved today. Another platform's OS string yields no
+    candidate, because guessing one would attribute the wrong vulnerabilities.
+    """
+    if not name or not version:
+        return []
+    cache = _ProductCache()
+    findings: list[ParsedFinding] = []
+    for candidate in windows_os_candidates(name):
+        if not await _product_is_known(session, candidate, cache):
+            continue
+        records = await lookup_cves_by_product(session, candidate)
+        os_cpe = synthesize_cpe(
+            MICROSOFT_VENDOR, candidate, version, part=PART_OPERATING_SYSTEM
+        )
+        for cve in records:
+            confidence = match_confidence(
+                cve.cpe_matches_json,
+                product=candidate,
+                version=version,
+                service_cpe=os_cpe,
+            )
+            if confidence in EMITTED_CONFIDENCES:
+                findings.append(
+                    _finding_from_os_cve(cve, name, version, candidate, confidence)
+                )
+        # The most specific product that NVD knows wins. Falling through to the
+        # broader one as well would report every CVE twice.
+        break
+    return findings
 
 
 async def correlate_asset_software(

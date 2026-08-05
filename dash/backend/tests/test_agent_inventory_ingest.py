@@ -11,6 +11,7 @@ from app.models.asset import Asset
 from app.models.cve import CveProductIndex, CveRecord
 from app.models.enums import (
     AssetType,
+    FindingType,
     ProbeKind,
     ProbeStatus,
     Severity,
@@ -27,6 +28,14 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from tests.conftest import probe_cert_headers, start_job_attempt
+
+# The reported build 10.0.22631.3737 falls inside this affected range.
+WINDOWS_RANGE = {
+    "vulnerable": True,
+    "criteria": "cpe:2.3:o:microsoft:windows_11_23h2:*:*:*:*:*:*:*:*",
+    "versionStartIncluding": "10.0.22631.0",
+    "versionEndExcluding": "10.0.22631.4000",
+}
 
 # Chrome 120.0.x before .200 is affected; the payload below reports .109.
 CHROME_RANGE = {
@@ -103,6 +112,15 @@ async def _seed_chrome_cve(session: AsyncSession) -> None:
         )
     )
     session.add(CveProductIndex(product="chrome", cve_id="CVE-2024-0519"))
+    session.add(
+        CveRecord(
+            cve_id="CVE-2024-21338",
+            cpe_matches_json=[WINDOWS_RANGE],
+            cvss_v3_json={"baseScore": 7.8},
+            description="Windows AppLocker driver elevation of privilege",
+        )
+    )
+    session.add(CveProductIndex(product="windows_11_23h2", cve_id="CVE-2024-21338"))
     await session.flush()
 
 
@@ -134,8 +152,9 @@ async def test_agent_inventory_upload_materializes_packages_and_findings(
     assert upload.status_code == 201, upload.text
     body = upload.json()
     assert body["packages_added"] == 2
-    # The vulnerable package produces a finding; the unresolvable one does not.
-    assert body["findings_created"] == 1
+    # One from the vulnerable package, one from the unpatched OS build. The
+    # unresolvable package contributes nothing.
+    assert body["findings_created"] == 2
 
     items = (
         await db_session.execute(
@@ -144,16 +163,24 @@ async def test_agent_inventory_upload_materializes_packages_and_findings(
     ).scalars().all()
     assert {item.source for item in items} == {SoftwareInventorySource.AGENT}
 
-    finding = await db_session.scalar(
-        select(Finding).where(Finding.asset_id == asset.id)
-    )
-    assert finding is not None
-    assert finding.cve_ids_json == ["CVE-2024-0519"]
-    assert finding.severity is Severity.HIGH
-    assert finding.scanner_name == "software-correlation"
+    findings = (
+        await db_session.execute(select(Finding).where(Finding.asset_id == asset.id))
+    ).scalars().all()
+    by_cve = {f.cve_ids_json[0]: f for f in findings}
+    assert set(by_cve) == {"CVE-2024-0519", "CVE-2024-21338"}
+
+    package_finding = by_cve["CVE-2024-0519"]
+    assert package_finding.finding_type is FindingType.VULNERABILITY
+    assert package_finding.severity is Severity.HIGH
+    assert package_finding.scanner_name == "software-correlation"
     # Asset-scoped: an installed package is not a reachable network service.
-    assert finding.service_id is None
-    assert finding.confidence == 90  # vendor-confirmed CPE match
+    assert package_finding.service_id is None
+    assert package_finding.confidence == 90  # vendor-confirmed CPE match
+
+    # An affected OS build is an unapplied security update, not a package issue.
+    os_finding = by_cve["CVE-2024-21338"]
+    assert os_finding.finding_type is FindingType.MISSING_PATCH
+    assert os_finding.evidence_json["reported_build"] == "10.0.22631.3737"
 
     # The upload ran in the request's own session, so re-read this one's cached
     # copy of the asset before asserting on what the ingest wrote.

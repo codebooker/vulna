@@ -41,6 +41,11 @@ class InventorySummary:
     packages_added: int = 0
     packages_updated: int = 0
     packages_removed: int = 0
+    # The reported OS identity, kept apart from the display string written to the
+    # asset. Correlating an operating system needs its name and version as
+    # separate values, and reparsing a joined string to recover them is lossy.
+    operating_system_name: str | None = None
+    operating_system_version: str | None = None
 
 
 @dataclass(frozen=True)
@@ -242,7 +247,14 @@ async def ingest_inventory(
             )
         )
     asset.last_assessed_at = now
-    return InventorySummary(len(packages), added, updated, removed)
+    return InventorySummary(
+        len(packages),
+        added,
+        updated,
+        removed,
+        operating_system_name=os_name,
+        operating_system_version=os_version,
+    )
 
 
 async def evaluate_eol(

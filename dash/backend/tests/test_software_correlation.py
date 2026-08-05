@@ -10,15 +10,17 @@ from app.intelligence.software_cpe import (
     normalize_display_name,
     publisher_vendors,
     synthesize_cpe,
+    windows_os_candidates,
 )
 from app.models.asset import Asset
 from app.models.cve import CveProductIndex, CveRecord
-from app.models.enums import AssetType, Severity, SoftwareInventorySource
+from app.models.enums import AssetType, FindingType, Severity, SoftwareInventorySource
 from app.models.organization import Organization
 from app.models.site import Site
 from app.models.software import SoftwareInventoryItem
 from app.services.software_correlation import (
     correlate_asset_software,
+    correlate_operating_system,
     correlate_software_items,
     resolve_product,
 )
@@ -342,3 +344,97 @@ async def test_correlate_asset_software_excludes_removed_packages(
 
     assert summary.items_seen == 1
     assert len(summary.findings) == 1
+
+
+# ---------------------------------------------------------------------------
+# Operating-system build correlation
+# ---------------------------------------------------------------------------
+
+WINDOWS_RANGE = {
+    "vulnerable": True,
+    "criteria": "cpe:2.3:o:microsoft:windows_11_23h2:*:*:*:*:*:*:*:*",
+    "versionStartIncluding": "10.0.22631.0",
+    "versionEndExcluding": "10.0.22631.4000",
+}
+
+
+def test_windows_os_candidates_prefer_the_release_then_the_product() -> None:
+    assert windows_os_candidates("Windows 11 Pro 23H2") == ["windows_11_23h2", "windows_11"]
+    # Editions do not affect exposure and are dropped.
+    assert windows_os_candidates("Windows 11 Enterprise 23H2")[0] == "windows_11_23h2"
+    # A Server year is product identity, not a trailing release.
+    assert windows_os_candidates("Windows Server 2022") == ["windows_server_2022"]
+
+
+def test_windows_os_candidates_refuse_over_broad_and_foreign_names() -> None:
+    # "windows_server" alone would match every Server CVE ever published.
+    assert "windows_server" not in windows_os_candidates("Windows Server 2022")
+    # Another platform must yield nothing rather than a guess.
+    for name in ("Ubuntu 24.04.1 LTS", "macOS Sonoma 14.5", "", "Debian GNU/Linux 12"):
+        assert windows_os_candidates(name) == []
+
+
+async def test_operating_system_build_in_range_becomes_a_missing_patch_finding(
+    db_session: AsyncSession,
+) -> None:
+    await _add_cve(
+        db_session, "CVE-2024-21338", [WINDOWS_RANGE], ["windows_11_23h2"], base_score=7.8
+    )
+
+    findings = await correlate_operating_system(
+        db_session, name="Windows 11 Pro 23H2", version="10.0.22631.3737"
+    )
+
+    assert len(findings) == 1
+    assert findings[0].finding_type is FindingType.MISSING_PATCH
+    assert findings[0].cve_ids == ["CVE-2024-21338"]
+    assert findings[0].evidence["reported_build"] == "10.0.22631.3737"
+    assert findings[0].confidence == 90  # vendor and part confirmed
+
+
+async def test_patched_build_reports_nothing(db_session: AsyncSession) -> None:
+    await _add_cve(db_session, "CVE-2024-21339", [WINDOWS_RANGE], ["windows_11_23h2"])
+
+    # Past the affected range: the update has been applied.
+    findings = await correlate_operating_system(
+        db_session, name="Windows 11 Pro 23H2", version="10.0.22631.4317"
+    )
+
+    assert findings == []
+
+
+async def test_os_without_a_build_revision_correlates_nothing(
+    db_session: AsyncSession,
+) -> None:
+    await _add_cve(db_session, "CVE-2024-21340", [WINDOWS_RANGE], ["windows_11_23h2"])
+
+    # A bare build cannot distinguish patched from unpatched, so reporting on it
+    # would be a guess either way.
+    for version in (None, "", "10.0.22631"):
+        assert await correlate_operating_system(
+            db_session, name="Windows 11 Pro 23H2", version=version
+        ) == []
+
+
+async def test_os_correlation_rejects_a_different_vendors_product(
+    db_session: AsyncSession,
+) -> None:
+    await _add_cve(
+        db_session,
+        "CVE-2024-99999",
+        [
+            {
+                "vulnerable": True,
+                "criteria": "cpe:2.3:o:someoneelse:windows_11_23h2:*:*:*:*:*:*:*:*",
+                "versionStartIncluding": "10.0.0.0",
+                "versionEndExcluding": "99.0.0.0",
+            }
+        ],
+        ["windows_11_23h2"],
+    )
+
+    findings = await correlate_operating_system(
+        db_session, name="Windows 11 Pro 23H2", version="10.0.22631.3737"
+    )
+
+    assert findings == []
