@@ -1,0 +1,397 @@
+// Package hostagent runs VulnaAgent: a self-scoped endpoint that inventories the
+// single host it is installed on.
+//
+// It is a sibling of the Scout rather than a mode of it, the same way VulnaRelay
+// is. Where Relay reimplemented its own transport because it has no signed policy
+// at all, an agent wants the opposite: it reuses internal/agent wholesale, so it
+// inherits mutual-TLS identity, Ed25519 job and policy verification, job leasing,
+// the durable result queue, and terminal-status reporting. Those are the parts
+// that must not be rewritten.
+//
+// What it deliberately does not use: the network scanner adapters, endpoint
+// discovery, and the Landlock scanner sandbox. An agent launches no scanners and
+// no child processes — it reads local state in-process — so there is nothing to
+// isolate and no reason to carry the machinery.
+package hostagent
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"runtime"
+	"syscall"
+	"time"
+
+	"github.com/codebooker/vulna/scout/internal/agent"
+	"github.com/codebooker/vulna/scout/internal/api"
+	"github.com/codebooker/vulna/scout/internal/buildinfo"
+	"github.com/codebooker/vulna/scout/internal/config"
+	"github.com/codebooker/vulna/scout/internal/enrollment"
+	"github.com/codebooker/vulna/scout/internal/executor"
+	"github.com/codebooker/vulna/scout/internal/policy"
+	"github.com/codebooker/vulna/scout/internal/queue"
+	"github.com/codebooker/vulna/scout/internal/scanners"
+	"github.com/codebooker/vulna/scout/internal/scanners/windows_inventory"
+	"github.com/codebooker/vulna/scout/internal/storage"
+)
+
+// The capability an agent advertises. It must match the plugin name in the signed
+// policy allowlist and in the job workflow, so it is a wire contract.
+const inventoryCapability = "windows_inventory"
+
+// Execute runs the agent CLI. The signature mirrors the Scout and Relay entry
+// points so the three binaries behave the same way from a service manager.
+func Execute(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		usage(stderr)
+		return 2
+	}
+	switch args[0] {
+	case "version":
+		fmt.Fprintf(stdout, "vulnaagent %s\n", buildinfo.Version)
+		return 0
+	case "enroll":
+		return runEnroll(args[1:], stdout, stderr)
+	case "run":
+		return runRun(args[1:], stdout, stderr)
+	case "status":
+		return runStatus(args[1:], stdout, stderr)
+	case "-h", "--help", "help":
+		usage(stdout)
+		return 0
+	default:
+		fmt.Fprintf(stderr, "vulnaagent: unknown command %q\n", args[0])
+		usage(stderr)
+		return 2
+	}
+}
+
+func usage(w io.Writer) {
+	fmt.Fprintln(w, "usage: vulnaagent <enroll|run|status|version> [flags]")
+}
+
+// DefaultStateDir is where enrollment material and cached policy live.
+//
+// Windows has no /var, and an agent's state must not sit in a user profile that
+// roams or is deleted with the account, so it goes under ProgramData.
+func DefaultStateDir() string {
+	if runtime.GOOS != "windows" {
+		return config.DefaultStateDir
+	}
+	if programData := os.Getenv("ProgramData"); programData != "" {
+		return filepath.Join(programData, "Vulna", "agent")
+	}
+	return `C:\ProgramData\Vulna\agent`
+}
+
+func loadConfig(server, stateDir, serverCA string) config.Config {
+	cfg := config.Default()
+	cfg.StateDir = DefaultStateDir()
+	if value := os.Getenv("VULNAAGENT_SERVER_URL"); value != "" {
+		cfg.ServerURL = value
+	}
+	if value := os.Getenv("VULNAAGENT_STATE_DIR"); value != "" {
+		cfg.StateDir = value
+	}
+	if value := os.Getenv("VULNAAGENT_SERVER_CA"); value != "" {
+		cfg.ServerCAPath = value
+	}
+	if server != "" {
+		cfg.ServerURL = server
+	}
+	if stateDir != "" {
+		cfg.StateDir = stateDir
+	}
+	if serverCA != "" {
+		cfg.ServerCAPath = serverCA
+	}
+	return cfg
+}
+
+// reportedHostname is what the orchestrator uses to name this probe when one
+// token enrolls many hosts. An unreadable hostname is not fatal: the orchestrator
+// falls back to a generated discriminator.
+func reportedHostname() string {
+	name, err := os.Hostname()
+	if err != nil {
+		return ""
+	}
+	return name
+}
+
+func runEnroll(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("enroll", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	server := fs.String("server", "", "VulnaDash base URL")
+	stateDir := fs.String("state-dir", "", "directory for agent state")
+	serverCA := fs.String("server-ca", "", "PEM CA bundle used to verify VulnaDash")
+	token := fs.String("token", "", "enrollment token (prefer VULNAAGENT_ENROLL_TOKEN)")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	cfg := loadConfig(*server, *stateDir, *serverCA)
+	secret := *token
+	if secret == "" {
+		// Preferred: the token arrives in the environment so it does not linger in
+		// a process listing or a service's recorded command line.
+		secret = os.Getenv("VULNAAGENT_ENROLL_TOKEN")
+	}
+	if secret == "" {
+		fmt.Fprintln(stderr, "vulnaagent: an enrollment token is required")
+		return 2
+	}
+	if cfg.ServerURL == "" {
+		fmt.Fprintln(stderr, "vulnaagent: a server URL is required")
+		return 2
+	}
+
+	store, err := storage.New(cfg.StateDir)
+	if err != nil {
+		fmt.Fprintf(stderr, "vulnaagent: %v\n", err)
+		return 1
+	}
+	if store.IsEnrolled() {
+		fmt.Fprintln(stderr, "vulnaagent: already enrolled; reset before enrolling again")
+		return 1
+	}
+
+	httpClient, err := api.NewEnrollHTTPClient(cfg.ServerCAPath, cfg.InsecureSkipVerify)
+	if err != nil {
+		fmt.Fprintf(stderr, "vulnaagent: %v\n", err)
+		return 1
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	state, err := enrollment.EnrollAs(
+		ctx, httpClient, cfg.ServerURL, secret, reportedHostname(), store,
+	)
+	if err != nil {
+		fmt.Fprintf(stderr, "vulnaagent: enrollment failed: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "vulnaagent: enrolled as %s\n", state.ProbeID)
+	fmt.Fprintln(stdout, "vulnaagent: awaiting administrator approval; no host is assessed until then")
+	return 0
+}
+
+func runStatus(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("status", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	stateDir := fs.String("state-dir", "", "directory for agent state")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	cfg := loadConfig("", *stateDir, "")
+	store, err := storage.New(cfg.StateDir)
+	if err != nil {
+		fmt.Fprintf(stderr, "vulnaagent: %v\n", err)
+		return 1
+	}
+	if !store.IsEnrolled() {
+		fmt.Fprintln(stdout, "vulnaagent: not enrolled")
+		return 0
+	}
+	state, err := store.LoadState()
+	if err != nil {
+		fmt.Fprintf(stderr, "vulnaagent: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "vulnaagent: enrolled as %s (site %s) against %s\n",
+		state.ProbeID, state.SiteID, state.ServerURL)
+	return 0
+}
+
+func runRun(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("run", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	server := fs.String("server", "", "VulnaDash base URL")
+	stateDir := fs.String("state-dir", "", "directory for agent state")
+	serverCA := fs.String("server-ca", "", "PEM CA bundle used to verify VulnaDash")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	cfg := loadConfig(*server, *stateDir, *serverCA)
+	store, err := storage.New(cfg.StateDir)
+	if err != nil {
+		fmt.Fprintf(stderr, "vulnaagent: %v\n", err)
+		return 1
+	}
+	if !store.IsEnrolled() {
+		fmt.Fprintln(stderr, "vulnaagent: not enrolled; run 'vulnaagent enroll' first")
+		return 1
+	}
+	state, err := store.LoadState()
+	if err != nil {
+		fmt.Fprintf(stderr, "vulnaagent: %v\n", err)
+		return 1
+	}
+	if cfg.ServerURL == "" {
+		cfg.ServerURL = state.ServerURL
+	}
+
+	client, err := api.NewMTLSClient(
+		cfg.ServerURL, state.ProbeID, store.CertPath(), store.KeyPath(),
+		cfg.ServerCAPath, cfg.InsecureSkipVerify,
+	)
+	if err != nil {
+		fmt.Fprintf(stderr, "vulnaagent: %v\n", err)
+		return 1
+	}
+	pubkey, err := policy.ParsePublicKey(state.SigningPublicKey)
+	if err != nil {
+		fmt.Fprintf(stderr, "vulnaagent: %v\n", err)
+		return 1
+	}
+
+	// Exactly one worker. An agent's signed policy permits only this plugin, so
+	// registering anything else would be unusable as well as wrong.
+	workflow := scanners.NewWorkflow(windows_inventory.NewWorker())
+	host := agent.New(client, store, pubkey, workflow)
+	if q, err := queue.Open(
+		filepath.Join(cfg.StateDir, "queue"), cfg.ResultQueueMaxBytes,
+	); err == nil {
+		// A laptop is offline more often than an appliance, so a durable queue is
+		// the difference between a delayed result and a lost one.
+		host.SetQueue(q)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if err := host.SyncPolicy(ctx); err != nil {
+		fmt.Fprintf(stderr, "vulnaagent: initial policy sync failed: %v\n", err)
+		// Fall back to the cached policy so a restart while offline still works.
+		// With neither, jobs are refused at verification: there is no path where
+		// an unverified job runs.
+		if loaded, cacheErr := host.LoadCachedPolicy(); cacheErr != nil {
+			fmt.Fprintf(stderr, "vulnaagent: cached policy unusable: %v\n", cacheErr)
+		} else if !loaded {
+			fmt.Fprintln(stderr, "vulnaagent: no local policy yet; jobs are refused until sync succeeds")
+		}
+	}
+
+	return loop(ctx, host, client, cfg, store, stdout, stderr)
+}
+
+func loop(
+	ctx context.Context,
+	host *agent.Agent,
+	client *api.Client,
+	cfg config.Config,
+	store *storage.Store,
+	stdout, stderr io.Writer,
+) int {
+	interval := time.Duration(cfg.HeartbeatIntervalSeconds) * time.Second
+	hb := buildHeartbeat()
+	var running *agent.RunningJob
+	var pendingResult *executor.Result
+
+	for {
+		if stopped, reason := store.IsStopped(); stopped {
+			fmt.Fprintf(stdout, "vulnaagent: stop requested (%s)\n", reason)
+			break
+		}
+		if running != nil {
+			if err := host.RenewLease(ctx, running); err != nil {
+				fmt.Fprintf(stderr, "vulnaagent: lease renewal failed: %v\n", err)
+			}
+		}
+
+		hb.PolicyHash = host.PolicyHash()
+		backlog, backlogBytes := host.QueueBacklog()
+		hb.Health["queue_backlog"] = backlog
+		hb.Health["queue_backlog_bytes"] = backlogBytes
+
+		resp, err := client.Heartbeat(ctx, hb)
+		switch {
+		case err == nil:
+			if resp.HeartbeatIntervalSeconds > 0 {
+				interval = time.Duration(resp.HeartbeatIntervalSeconds) * time.Second
+			}
+			if _, drainErr := host.DrainQueue(ctx); drainErr != nil {
+				fmt.Fprintf(stderr, "vulnaagent: queue drain failed: %v\n", drainErr)
+			}
+			if resp.Policy.UpdateAvailable {
+				if syncErr := host.SyncPolicy(ctx); syncErr != nil {
+					fmt.Fprintf(stderr, "vulnaagent: policy sync failed: %v\n", syncErr)
+				}
+			}
+			if running == nil {
+				started, pollErr := host.PollAndStart(ctx)
+				var rejected api.ErrRejected
+				if errors.As(pollErr, &rejected) {
+					fmt.Fprintf(stderr, "vulnaagent: rejected by orchestrator: %v\n", pollErr)
+					return 1
+				}
+				if pollErr != nil {
+					fmt.Fprintf(stderr, "vulnaagent: job poll failed: %v\n", pollErr)
+				}
+				running = started
+			}
+		default:
+			var rejected api.ErrRejected
+			if errors.As(err, &rejected) {
+				// Revoked or disabled centrally: stop rather than keep polling.
+				fmt.Fprintf(stderr, "vulnaagent: rejected by orchestrator: %v\n", err)
+				return 1
+			}
+			if ctx.Err() != nil {
+				break
+			}
+			fmt.Fprintf(stderr, "vulnaagent: heartbeat failed: %v\n", err)
+		}
+
+		tick := interval
+		if running != nil {
+			// Poll faster while work is in flight so a short collection is not
+			// held up by a minute-long heartbeat interval.
+			tick = time.Second
+			select {
+			case result := <-running.Done():
+				pendingResult = &result
+			default:
+			}
+			if pendingResult != nil {
+				if err := host.Finalize(ctx, running, *pendingResult); err != nil {
+					fmt.Fprintf(stderr, "vulnaagent: finalize failed: %v\n", err)
+				} else {
+					running = nil
+					pendingResult = nil
+				}
+			}
+		}
+
+		select {
+		case <-ctx.Done():
+			if running != nil {
+				running.Cancel()
+			}
+		case <-time.After(tick):
+		}
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	fmt.Fprintln(stdout, "vulnaagent: shutting down")
+	return 0
+}
+
+func buildHeartbeat() api.HeartbeatRequest {
+	return api.HeartbeatRequest{
+		AgentVersion:    buildinfo.Version,
+		Hostname:        reportedHostname(),
+		OperatingSystem: runtime.GOOS,
+		Architecture:    runtime.GOARCH,
+		// An agent advertises only what it can actually do. Notably absent is
+		// every network scanner, which is also what its signed policy permits.
+		Capabilities: []string{inventoryCapability},
+		Health:       map[string]any{},
+	}
+}

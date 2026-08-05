@@ -44,6 +44,7 @@ from app.models.enums import (
     EnrollmentTokenStatus,
     JobMode,
     JobStatus,
+    ProbeKind,
     ProbeStatus,
     SoftwareInventorySource,
 )
@@ -102,6 +103,7 @@ from app.services.scan_observability import (
     sanitize_label,
 )
 from app.services.signing import document_hash, get_signer
+from app.services.software_correlation import correlate_asset_software
 from app.services.software_inventory import SoftwareInventoryError, ingest_inventory
 from app.services.testssl_parser import TestsslParseError, parse_testssl_json
 from app.services.zap_parser import ZapParseError, parse_zap_json
@@ -118,6 +120,15 @@ _RESULT_FORMATS_BY_SCANNER = {
     "metasploit": "metasploit_json",
     "ssh_inventory": "software_inventory_json",
     "winrm_inventory": "software_inventory_json",
+    "windows_inventory": "software_inventory_json",
+}
+
+# Inventory collectors, whatever their transport, upload the same payload schema
+# and are ingested the same way.
+_INVENTORY_SOURCES_BY_SCANNER = {
+    "ssh_inventory": SoftwareInventorySource.SSH,
+    "winrm_inventory": SoftwareInventorySource.WINRM,
+    "windows_inventory": SoftwareInventorySource.AGENT,
 }
 
 router = APIRouter(prefix="/probes", tags=["probes"])
@@ -1741,9 +1752,24 @@ async def upload_job_results(
             if isinstance(output, dict):
                 await pentest_service.record_pentest_result(session, job=job, output=output)
             result = ResultIngestSummary()
-        elif scanner in ("ssh_inventory", "winrm_inventory"):
-            expected_protocol = scanner.removesuffix("_inventory")
-            if expected_protocol not in job.credential_protocols_json or job.asset_id is None:
+        elif scanner in _INVENTORY_SOURCES_BY_SCANNER:
+            if job.asset_id is None:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="Inventory result does not match the signed job",
+                )
+            if scanner == "windows_inventory":
+                # A local collector holds no credential, so there is no protocol
+                # to match. What must hold instead is that the endpoint really is
+                # an agent: only an agent's signed policy permits this plugin, and
+                # requiring the kind here means a Scout cannot claim local
+                # inventory it could not have collected.
+                if probe.kind is not ProbeKind.AGENT:
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        detail="Local inventory can only be reported by a VulnaAgent",
+                    )
+            elif scanner.removesuffix("_inventory") not in job.credential_protocols_json:
                 raise HTTPException(
                     status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                     detail="Inventory result does not match the signed authenticated job",
@@ -1752,18 +1778,30 @@ async def upload_job_results(
                 session,
                 job=job,
                 raw=body,
-                source=(
-                    SoftwareInventorySource.SSH
-                    if scanner == "ssh_inventory"
-                    else SoftwareInventorySource.WINRM
-                ),
+                source=_INVENTORY_SOURCES_BY_SCANNER[scanner],
                 now=now,
+            )
+            # Inventory only becomes useful once it is correlated: without this the
+            # packages are recorded and nothing is ever reported about them. Run it
+            # here so every collector — local or credentialed — produces findings
+            # by the same rules.
+            correlation = await correlate_asset_software(
+                session,
+                organization_id=job.organization_id,
+                asset_id=job.asset_id,
+            )
+            findings = await ingest_findings(
+                session, job=job, parsed=correlation.findings, now=now
             )
             result = ResultIngestSummary(
                 packages_seen=inventory.packages_seen,
                 packages_added=inventory.packages_added,
                 packages_updated=inventory.packages_updated,
                 packages_removed=inventory.packages_removed,
+                findings_seen=findings.findings_seen,
+                findings_created=findings.findings_created,
+                findings_updated=findings.findings_updated,
+                change_events=findings.change_events,
             )
         else:
             raise HTTPException(

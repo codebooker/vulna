@@ -59,6 +59,10 @@ type enrollRequest struct {
 	Token                  string `json:"token"`
 	CSRPEM                 string `json:"csr_pem"`
 	EncryptionPublicKeyB64 string `json:"encryption_public_key_b64"`
+	// Reported so one reusable token can enroll a fleet of hosts and still
+	// produce distinguishable probe names. Display metadata only: the
+	// orchestrator derives no authority from it.
+	Hostname string `json:"hostname,omitempty"`
 }
 
 type enrollResponse struct {
@@ -77,6 +81,21 @@ func Enroll(
 	ctx context.Context,
 	client *http.Client,
 	serverURL, token string,
+	store *storage.Store,
+) (storage.State, error) {
+	return EnrollAs(ctx, client, serverURL, token, "", store)
+}
+
+// EnrollAs is Enroll with a self-reported hostname.
+//
+// A single-use token names exactly one probe, so the ordinary path sends nothing.
+// A token that enrolls many hosts needs each one to identify itself or every probe
+// in the fleet arrives with the same name. The value is a label the orchestrator
+// sanitizes; it is never part of an authorization decision.
+func EnrollAs(
+	ctx context.Context,
+	client *http.Client,
+	serverURL, token, hostname string,
 	store *storage.Store,
 ) (storage.State, error) {
 	var state storage.State
@@ -100,6 +119,7 @@ func Enroll(
 		EncryptionPublicKeyB64: base64.StdEncoding.EncodeToString(
 			credentialPrivateKey.PublicKey().Bytes(),
 		),
+		Hostname: hostname,
 	})
 	if err != nil {
 		return state, fmt.Errorf("encode enroll request: %w", err)

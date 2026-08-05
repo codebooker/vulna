@@ -109,6 +109,19 @@ probe-build-all: ## Cross-compile the probe for linux/amd64 and linux/arm64
 	cd $(SCOUT_DIR) && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o bin/vulnascout-linux-amd64 ./cmd/vulnascout
 	cd $(SCOUT_DIR) && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o bin/vulnascout-linux-arm64 ./cmd/vulnascout
 
+.PHONY: agent-build
+agent-build: ## Build the VulnaAgent binary into scout/bin
+	cd $(SCOUT_DIR) && go build -o bin/vulnaagent ./cmd/vulnaagent
+
+.PHONY: agent-build-all
+agent-build-all: ## Cross-compile VulnaAgent for windows/amd64 and windows/arm64
+	cd $(SCOUT_DIR) && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o bin/vulnaagent-windows-amd64.exe ./cmd/vulnaagent
+	cd $(SCOUT_DIR) && CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build -o bin/vulnaagent-windows-arm64.exe ./cmd/vulnaagent
+
+.PHONY: agent-verify-windows
+agent-verify-windows: ## Compile-check every package for windows/amd64 (host-runnable proxy for CI)
+	cd $(SCOUT_DIR) && GOOS=windows GOARCH=amd64 go build ./... && GOOS=windows GOARCH=amd64 go vet ./...
+
 .PHONY: probe-test
 probe-test: ## Run probe tests and vet
 	cd $(SCOUT_DIR) && go vet ./... && go test ./...

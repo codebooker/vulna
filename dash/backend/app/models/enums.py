@@ -594,6 +594,9 @@ class SoftwareInventorySource(StrEnum):
 
     SSH = "ssh"
     WINRM = "winrm"
+    # Collected locally by a VulnaAgent on the host itself, with no credential
+    # and no network reachability requirement.
+    AGENT = "agent"
     MANUAL = "manual"
 
 
