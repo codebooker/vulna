@@ -24,6 +24,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
 	"time"
 
@@ -43,6 +44,9 @@ import (
 // The capability an agent advertises. It must match the plugin name in the signed
 // policy allowlist and in the job workflow, so it is a wire contract.
 const inventoryCapability = "windows_inventory"
+
+// Ceiling on the finalize backoff, matching the Scout's.
+const maxFinalizeRetryDelay = 30 * time.Second
 
 // Execute runs the agent CLI. The signature mirrors the Scout and Relay entry
 // points so the three binaries behave the same way from a service manager.
@@ -170,6 +174,9 @@ func runEnroll(args []string, stdout, stderr io.Writer) int {
 	stateDir := fs.String("state-dir", "", "directory for agent state")
 	serverCA := fs.String("server-ca", "", "PEM CA bundle used to verify VulnaDash")
 	token := fs.String("token", "", "enrollment token (prefer VULNAAGENT_ENROLL_TOKEN)")
+	tokenFile := fs.String(
+		"token-file", "", "file containing the enrollment token; removed after a successful read",
+	)
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -180,6 +187,24 @@ func runEnroll(args []string, stdout, stderr io.Writer) int {
 		// Preferred: the token arrives in the environment so it does not linger in
 		// a process listing or a service's recorded command line.
 		secret = os.Getenv("VULNAAGENT_ENROLL_TOKEN")
+	}
+	if secret == "" {
+		if path := *tokenFile; path != "" {
+			// An installer cannot hand a token to a deferred action through the
+			// environment, and putting it on the command line would leak it to the
+			// process list and the MSI log. A short-lived file it can ACL is the
+			// remaining option; consume and delete it so it does not outlive the
+			// install.
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				fmt.Fprintf(stderr, "vulnaagent: cannot read the token file: %v\n", err)
+				return 1
+			}
+			secret = strings.TrimSpace(string(raw))
+			if removeErr := os.Remove(path); removeErr != nil {
+				fmt.Fprintf(stderr, "vulnaagent: warning: token file not removed: %v\n", removeErr)
+			}
+		}
 	}
 	if secret == "" {
 		fmt.Fprintln(stderr, "vulnaagent: an enrollment token is required")
@@ -346,6 +371,8 @@ func loop(
 	hb := buildHeartbeat()
 	var running *agent.RunningJob
 	var pendingResult *executor.Result
+	finalizeRetryDelay := time.Second
+	var nextFinalizeAttempt time.Time
 
 	for {
 		if stopped, reason := store.IsStopped(); stopped {
@@ -396,10 +423,12 @@ func loop(
 				fmt.Fprintf(stderr, "vulnaagent: rejected by orchestrator: %v\n", err)
 				return 1
 			}
-			if ctx.Err() != nil {
-				break
+			// A heartbeat that fails because we are shutting down is not a fault
+			// worth reporting. (A bare break here would leave the switch, not the
+			// loop — the loop exit is the ctx check after the tick below.)
+			if ctx.Err() == nil {
+				fmt.Fprintf(stderr, "vulnaagent: heartbeat failed: %v\n", err)
 			}
-			fmt.Fprintf(stderr, "vulnaagent: heartbeat failed: %v\n", err)
 		}
 
 		tick := interval
@@ -412,12 +441,21 @@ func loop(
 				pendingResult = &result
 			default:
 			}
-			if pendingResult != nil {
+			if pendingResult != nil && !time.Now().Before(nextFinalizeAttempt) {
 				if err := host.Finalize(ctx, running, *pendingResult); err != nil {
 					fmt.Fprintf(stderr, "vulnaagent: finalize failed: %v\n", err)
+					// Back off rather than retrying every tick. A finalize that
+					// keeps failing is usually the orchestrator being unreachable,
+					// and hammering it once a second helps nobody.
+					nextFinalizeAttempt = time.Now().Add(finalizeRetryDelay)
+					if finalizeRetryDelay < maxFinalizeRetryDelay {
+						finalizeRetryDelay *= 2
+					}
 				} else {
 					running = nil
 					pendingResult = nil
+					finalizeRetryDelay = time.Second
+					nextFinalizeAttempt = time.Time{}
 				}
 			}
 		}

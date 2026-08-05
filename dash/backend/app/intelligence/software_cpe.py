@@ -237,6 +237,31 @@ def candidate_products(name: str, publisher: str | None = None) -> list[str]:
     return [c for c in candidates if c not in _GENERIC_PRODUCT_TOKENS]
 
 
+def _build_number(version: str | None) -> int:
+    """The build component of a Windows version like ``10.0.22631.3737``."""
+    if not version:
+        return 0
+    parts = version.split(".")
+    if len(parts) < 3 or not parts[2].isdigit():
+        return 0
+    return int(parts[2])
+
+
+def windows_build_is_correlatable(version: str | None) -> bool:
+    """Whether a Windows version is precise enough to correlate against.
+
+    A version without the update build revision — "10.0.20348", which is what the
+    WinRM collector reports — compares as *lower* than every revision of the same
+    build, so it satisfies essentially every ranged Windows CVE ever published.
+    Correlating it would emit hundreds of critical findings per host, all of them
+    unfounded. Four components are required.
+    """
+    if not version:
+        return False
+    parts = version.split(".")
+    return len(parts) >= 4 and all(part.isdigit() for part in parts[:4])
+
+
 def synthesize_cpe(
     vendor: str, product: str, version: str | None = None, *, part: str = PART_APPLICATION
 ) -> str:
@@ -295,7 +320,12 @@ _WINDOWS_EDITIONS = frozenset(
 _WINDOWS_RELEASE = re.compile(r"^(?:\d{2}h[12]|\d{4})$")
 
 
-def windows_os_candidates(name: str) -> list[str]:
+# Windows 11 never updated the registry ProductName — it still reads "Windows 10".
+# The build number is the only reliable discriminator, and 22000 is where 11 began.
+_WINDOWS_11_MIN_BUILD = 22000
+
+
+def windows_os_candidates(name: str, version: str | None = None) -> list[str]:
     """Candidate CPE product tokens for a reported Windows OS name, specific first.
 
     ``"Windows 11 Pro 23H2"`` yields ``windows_11_23h2`` then ``windows_11``: the
@@ -308,14 +338,14 @@ def windows_os_candidates(name: str) -> list[str]:
     """
     # Not normalize_display_name: that drops a trailing number as a version, and
     # for an OS the trailing number is often the identity ("Windows Server 2022").
-    normalized = _strip_display_noise(name)
-    if not normalized.startswith("windows"):
+    # Strip editions *before* testing for Windows: WinRM reports
+    # Win32_OperatingSystem.Caption, which always begins "Microsoft Windows", and
+    # testing the raw string would discard every credentialed Windows host.
+    tokens = [
+        t for t in _strip_display_noise(name).split(" ") if t and t not in _WINDOWS_EDITIONS
+    ]
+    if not tokens or tokens[0] != "windows":
         return []
-
-    tokens = [t for t in normalized.split(" ") if t and t not in _WINDOWS_EDITIONS]
-    if not tokens:
-        return []
-
     release = ""
     if _WINDOWS_RELEASE.match(tokens[-1]) and len(tokens) > 1:
         # Only a trailing token is a release. "Windows Server 2022" ends in what
@@ -327,6 +357,10 @@ def windows_os_candidates(name: str) -> list[str]:
         base_tokens = tokens
 
     base = "_".join(base_tokens)
+    # Correct "windows_10" to "windows_11" when the build says so, or every
+    # Windows 11 host correlates against the wrong product and reports nothing.
+    if base == "windows_10" and _build_number(version) >= _WINDOWS_11_MIN_BUILD:
+        base = "windows_11"
     candidates: list[str] = []
     if release and base:
         candidates.append(f"{base}_{release}")

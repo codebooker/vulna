@@ -27,13 +27,14 @@ from dataclasses import dataclass, field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.intelligence.matching import match_confidence
+from app.intelligence.matching import match_confidence, parse_cpe
 from app.intelligence.software_cpe import (
     MICROSOFT_VENDOR,
     PART_OPERATING_SYSTEM,
     candidate_products,
     publisher_vendors,
     synthesize_cpe,
+    windows_build_is_correlatable,
     windows_os_candidates,
 )
 from app.models.cve import CveProductIndex, CveRecord
@@ -181,6 +182,59 @@ def _finding_from_cve(
     )
 
 
+def vendors_for_product(records: list[CveRecord], product: str) -> set[str]:
+    """The vendors NVD associates with a CPE product, taken from the CVEs themselves.
+
+    ``cve_product_index`` stores no vendor, so this is the only place the vendor
+    can be grounded in real data rather than inferred from a publisher string.
+    """
+    vendors: set[str] = set()
+    for cve in records:
+        for match in cve.cpe_matches_json:
+            if not isinstance(match, dict):
+                continue
+            cpe = parse_cpe(str(match.get("criteria", "")))
+            if cpe is not None and cpe.product == product and cpe.vendor not in ("*", "-", ""):
+                vendors.add(cpe.vendor)
+    return vendors
+
+
+def resolve_vendor(
+    publisher_candidates: list[str], nvd_vendors: set[str]
+) -> tuple[str | None, bool]:
+    """Decide which vendor, if any, may be enforced against a product's CVEs.
+
+    Returns ``(vendor_to_enforce, may_correlate)``.
+
+    The publisher is *evidence*, never an assertion. Enforcing an unconfirmed
+    guess is worse than not enforcing one: a publisher string almost never equals
+    the CPE vendor ("Igor Pavlov" versus "7-zip", "Apache Software Foundation"
+    versus "apache"), and a mismatched vendor causes ``match_confidence`` to reject
+    every match — silently reporting vulnerable software as clean.
+
+    So the publisher is used only when it *confirms* a vendor NVD actually
+    publishes this product under. Otherwise the decision falls to whether the
+    product name is ambiguous:
+
+    * confirmed — enforce it, and the match can reach high confidence;
+    * unconfirmed but exactly one vendor publishes the product — correlate without
+      enforcing a vendor, because there is no ambiguity to resolve;
+    * unconfirmed and several vendors publish it — refuse, since picking one would
+      attribute another vendor's vulnerabilities;
+    * no publisher at all — refuse. A registry entry with no publisher is too weak
+      to attribute CVEs to, and an in-house tool sharing a name with a known
+      product is exactly how a false critical gets manufactured.
+    """
+    if not publisher_candidates:
+        return None, False
+    confirmed = [vendor for vendor in publisher_candidates if vendor in nvd_vendors]
+    if confirmed:
+        return confirmed[0], True
+    if len(nvd_vendors) == 1:
+        return None, True
+    return None, False
+
+
 async def correlate_software_items(
     session: AsyncSession,
     *,
@@ -195,30 +249,43 @@ async def correlate_software_items(
         resolved = await resolve_product(
             session, name=item.name, publisher=item.publisher, cache=cache
         )
-        if resolved is None:
+        def record_unresolved(name: str) -> None:
             summary.items_unresolved += 1
-            key = item.name.casefold()
+            key = name.casefold()
             if key not in unresolved_seen and len(unresolved_seen) < _UNRESOLVED_SAMPLE_LIMIT:
                 unresolved_seen.add(key)
-                summary.unresolved_names.append(item.name)
+                summary.unresolved_names.append(name)
+
+        if resolved is None:
+            record_unresolved(item.name)
             continue
-        summary.items_resolved += 1
 
         if resolved.product not in cache.records:
             cache.records[resolved.product] = await lookup_cves_by_product(
                 session, resolved.product
             )
+        records = cache.records[resolved.product]
 
-        # Supplying a synthesized CPE makes the vendor authoritative: a CVE
-        # indexed under the same product but a different vendor is rejected
-        # rather than reported. Without a publisher there is no vendor to
-        # enforce, so the match is product+version only and caps at medium.
-        item_cpe = (
-            synthesize_cpe(resolved.vendor, resolved.product, item.version)
-            if resolved.vendor
-            else None
+        # Ground the vendor in the CVE data before letting it veto anything.
+        vendor, may_correlate = resolve_vendor(
+            publisher_vendors(item.publisher), vendors_for_product(records, resolved.product)
         )
-        for cve in cache.records[resolved.product]:
+        if not may_correlate:
+            # Ambiguous rather than clean. Counting it as unresolved is what keeps
+            # the coverage summary honest — reporting it as correlated-with-no-CVEs
+            # would present an unanswered question as a clean bill of health.
+            record_unresolved(item.name)
+            continue
+        summary.items_resolved += 1
+
+        # A confirmed vendor is worth enforcing, and lifts the match to high
+        # confidence. An unconfirmed one is not supplied at all, because rejecting
+        # every match on a guessed vendor reports vulnerable software as clean.
+        resolved = ResolvedProduct(product=resolved.product, vendor=vendor)
+        item_cpe = (
+            synthesize_cpe(vendor, resolved.product, item.version) if vendor else None
+        )
+        for cve in records:
             confidence = match_confidence(
                 cve.cpe_matches_json,
                 product=resolved.product,
@@ -291,12 +358,21 @@ async def correlate_operating_system(
     """
     if not name or not version:
         return []
+    if not windows_build_is_correlatable(version):
+        # A build without its update revision compares below every revision of the
+        # same build, so it would satisfy nearly every ranged Windows CVE. Silence
+        # is correct here; a flood of unfounded criticals is not.
+        return []
     cache = _ProductCache()
     findings: list[ParsedFinding] = []
-    for candidate in windows_os_candidates(name):
+    for candidate in windows_os_candidates(name, version):
         if not await _product_is_known(session, candidate, cache):
             continue
         records = await lookup_cves_by_product(session, candidate)
+        if not records:
+            # Known to the vocabulary but with nothing cached for it yet; the
+            # broader product may still have records, so keep looking.
+            continue
         os_cpe = synthesize_cpe(
             MICROSOFT_VENDOR, candidate, version, part=PART_OPERATING_SYSTEM
         )

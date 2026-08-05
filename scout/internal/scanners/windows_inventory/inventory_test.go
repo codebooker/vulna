@@ -298,3 +298,69 @@ func TestPlatformCollectorIsHonestAboutUnsupportedHosts(t *testing.T) {
 		t.Errorf("unexpected error text: %v", err)
 	}
 }
+
+func TestCompareVersionsOrdersNumericSegmentsNumerically(t *testing.T) {
+	cases := []struct {
+		left, right string
+		want        int
+	}{
+		// A lexical compare gets this backwards, which is the whole point.
+		{"120.0.6099.109", "120.0.6099.1090", -1},
+		{"9.0", "10.0", -1},
+		{"1.2.3", "1.2.3", 0},
+		{"2.0", "1.9.9", 1},
+		// A shared prefix with more segments is the later release.
+		{"1.2", "1.2.1", -1},
+		// Non-numeric segments fall back to a string compare rather than panic.
+		{"1.0-beta", "1.0-rc", -1},
+		{"", "1.0", -1},
+	}
+	for _, c := range cases {
+		if got := compareVersions(c.left, c.right); got != c.want {
+			t.Errorf("compareVersions(%q, %q) = %d, want %d", c.left, c.right, got, c.want)
+		}
+	}
+}
+
+func TestDuplicateAcrossUserHivesKeepsTheMostExposedVersion(t *testing.T) {
+	// Two users each with their own per-user Chrome, at different versions. The
+	// orchestrator stores one row per name-and-architecture, so reporting the
+	// newer one would hide a genuinely vulnerable install on the same machine.
+	packages, err := NormalizePackages([]RawPackage{
+		{
+			DisplayName: "Google Chrome", DisplayVersion: "125.0.6422.60",
+			Architecture: ArchX64, InstallDate: "20240601",
+		},
+		{
+			DisplayName: "Google Chrome", DisplayVersion: "120.0.6099.109",
+			Architecture: ArchX64, InstallDate: "20240115",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(packages) != 1 {
+		t.Fatalf("got %d packages, want 1", len(packages))
+	}
+	if packages[0].Version != "120.0.6099.109" {
+		t.Errorf("Version = %q, want the lower (more exposed) version", packages[0].Version)
+	}
+	// The install date must follow the version it describes.
+	if packages[0].InstallDate == nil || *packages[0].InstallDate != "2024-01-15" {
+		t.Errorf("InstallDate = %v, want the date of the retained version", packages[0].InstallDate)
+	}
+}
+
+func TestDuplicateKeepsTheFirstWhenTheSecondIsNewer(t *testing.T) {
+	packages, err := NormalizePackages([]RawPackage{
+		{DisplayName: "7-Zip", DisplayVersion: "23.01", Architecture: ArchX64},
+		{DisplayName: "7-Zip", DisplayVersion: "24.09", Architecture: ArchX64},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(packages) != 1 || packages[0].Version != "23.01" {
+		t.Errorf("got %+v, want a single entry at 23.01", packages)
+	}
+}

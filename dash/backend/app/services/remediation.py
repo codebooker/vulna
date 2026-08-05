@@ -105,6 +105,13 @@ async def finalize_scanner_verification(
         "nuclei": ("nuclei",),
         "testssl": ("testssl",),
         "zap": ("zap",),
+        # Every inventory collector produces the same finding namespace. Without
+        # these entries an inventory finding is created once and never resolved:
+        # patching the software stops it being re-observed, but nothing closes it,
+        # so a remediated host keeps reporting the vulnerability forever.
+        "ssh_inventory": ("software-correlation",),
+        "winrm_inventory": ("software-correlation",),
+        "windows_inventory": ("software-correlation",),
     }.get(scanner, ())
     resolved = 0
     for namespace in namespaces:

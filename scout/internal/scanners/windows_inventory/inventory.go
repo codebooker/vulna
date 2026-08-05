@@ -3,9 +3,9 @@
 //
 // This is the local counterpart to the WinRM collector, which reaches a remote
 // host from a Scout using stored administrator credentials. Running on the host
-// removes that credential entirely, sees per-user installs a remote registry read
-// misses, and works on a laptop that is not on the corporate network when a scan
-// window opens.
+// removes that credential entirely, sees per-user installs in every loaded user
+// hive that a remote registry read misses, and works on a laptop that is not on
+// the corporate network when a scan window opens.
 //
 // Collection and normalization are deliberately separate. A platform Collector
 // does nothing but read raw values, and everything that decides what those values
@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"strconv"
 	"strings"
 	"time"
 
@@ -140,7 +141,8 @@ func NormalizeOS(raw RawOS) OperatingSystem {
 // name-and-architecture, which is the identity the orchestrator stores.
 func NormalizePackages(raw []RawPackage) ([]Package, error) {
 	packages := make([]Package, 0, len(raw))
-	seen := make(map[string]struct{}, len(raw))
+	// identity -> index into packages, so a later duplicate can amend the entry.
+	seen := make(map[string]int, len(raw))
 	for _, entry := range raw {
 		if entry.SystemComponent {
 			continue
@@ -156,10 +158,20 @@ func NormalizePackages(raw []RawPackage) ([]Package, error) {
 		}
 		key := strings.ToLower(name)
 		identity := key + "\x00" + strings.ToLower(architecture)
-		if _, duplicate := seen[identity]; duplicate {
+		if at, duplicate := seen[identity]; duplicate {
+			// The same product can appear in more than one hive — two users with
+			// their own per-user copy, at different versions. The orchestrator
+			// stores one row per name-and-architecture, so exactly one survives,
+			// and picking arbitrarily could report the patched copy while hiding a
+			// vulnerable one. Keep the lowest version: reporting the most exposed
+			// copy is the only safe way to lose information here.
+			if compareVersions(version, packages[at].Version) < 0 {
+				packages[at].Version = truncate(version, maxVersionLength)
+				packages[at].InstallDate = normalizeInstallDate(entry.InstallDate)
+			}
 			continue
 		}
-		seen[identity] = struct{}{}
+		seen[identity] = len(packages)
 		if len(packages) >= maxPackages {
 			return nil, fmt.Errorf("host reports more than %d installed packages", maxPackages)
 		}
@@ -178,6 +190,47 @@ func NormalizePackages(raw []RawPackage) ([]Package, error) {
 	}
 	return packages, nil
 }
+
+// compareVersions orders two version strings, returning -1, 0, or 1.
+//
+// Numeric segments compare numerically so 120.0.6099.109 sorts below
+// 120.0.6099.1090, which a lexical comparison gets wrong. Segments that are not
+// numeric on both sides fall back to a string compare. This mirrors the
+// orchestrator's own version comparison; it only has to order two observations of
+// the same product, not decide whether either is affected.
+func compareVersions(left, right string) int {
+	leftParts := strings.FieldsFunc(left, isVersionSeparator)
+	rightParts := strings.FieldsFunc(right, isVersionSeparator)
+	for i := 0; i < len(leftParts) && i < len(rightParts); i++ {
+		l, lErr := strconv.Atoi(leftParts[i])
+		r, rErr := strconv.Atoi(rightParts[i])
+		if lErr == nil && rErr == nil {
+			if l != r {
+				if l < r {
+					return -1
+				}
+				return 1
+			}
+			continue
+		}
+		if leftParts[i] != rightParts[i] {
+			if leftParts[i] < rightParts[i] {
+				return -1
+			}
+			return 1
+		}
+	}
+	// A shared prefix with more segments is the later release: 1.2.1 after 1.2.
+	switch {
+	case len(leftParts) < len(rightParts):
+		return -1
+	case len(leftParts) > len(rightParts):
+		return 1
+	}
+	return 0
+}
+
+func isVersionSeparator(r rune) bool { return r == '.' || r == '-' || r == '_' || r == '+' }
 
 // normalizeInstallDate converts Windows' "YYYYMMDD" to an ISO date.
 //

@@ -85,9 +85,28 @@
 
     <!-- Enrollment runs before the service starts, so the service finds state
          already present. It is deferred and runs with elevated rights because it
-         writes to ProgramData. -->
+         writes to ProgramData.
+
+         A deferred action receives no MSI properties and no inherited
+         environment, so the token cannot be passed the way the agent prefers.
+         Putting it on the command line is not an option either: that leaks it to
+         the process list and to the installer log. So the token is written to a
+         file the agent consumes and deletes. The file lands under the
+         machine-only ProgramData tree, and the write itself is deferred so the
+         value never appears in a verbose log. -->
+    <SetProperty Id="WriteEnrollToken"
+                 Value="&quot;cmd.exe&quot; /c mkdir &quot;[CommonAppDataFolder]Vulna\agent&quot; 2&gt;nul &amp; &gt;&quot;[CommonAppDataFolder]Vulna\agent\enroll.token&quot; echo [ENROLL_TOKEN]"
+                 Before="WriteEnrollToken"
+                 Sequence="execute" />
+    <CustomAction Id="WriteEnrollToken"
+                  BinaryRef="Wix4UtilCA_X64"
+                  DllEntry="WixSilentExec64"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="check" />
+
     <SetProperty Id="EnrollAgent"
-                 Value="&quot;[AGENTFOLDER]vulnaagent.exe&quot; enroll -server &quot;[SERVER_URL]&quot; -server-ca &quot;[SERVER_CA]&quot;"
+                 Value="&quot;[AGENTFOLDER]vulnaagent.exe&quot; enroll -server &quot;[SERVER_URL]&quot; -server-ca &quot;[SERVER_CA]&quot; -token-file &quot;[CommonAppDataFolder]Vulna\agent\enroll.token&quot;"
                  Before="EnrollAgent"
                  Sequence="execute" />
     <CustomAction Id="EnrollAgent"
@@ -97,10 +116,26 @@
                   Impersonate="no"
                   Return="check" />
 
+    <!-- Best effort: the agent deletes the file after reading it, so this only
+         matters when enrollment failed before it got that far. -->
+    <SetProperty Id="RemoveEnrollToken"
+                 Value="&quot;cmd.exe&quot; /c del /q &quot;[CommonAppDataFolder]Vulna\agent\enroll.token&quot;"
+                 Before="RemoveEnrollToken"
+                 Sequence="execute" />
+    <CustomAction Id="RemoveEnrollToken"
+                  BinaryRef="Wix4UtilCA_X64"
+                  DllEntry="WixSilentExec64"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+
     <InstallExecuteSequence>
       <!-- Only on a fresh install: re-enrolling an already-enrolled host would
            mint a second probe identity for the same machine. -->
+      <Custom Action="WriteEnrollToken" Before="EnrollAgent" Condition="NOT Installed AND ENROLL_TOKEN" />
+      <!-- Anchored to StartServices so the service finds enrollment state present. -->
       <Custom Action="EnrollAgent" Before="StartServices" Condition="NOT Installed AND ENROLL_TOKEN" />
+      <Custom Action="RemoveEnrollToken" After="EnrollAgent" Condition="NOT Installed AND ENROLL_TOKEN" />
     </InstallExecuteSequence>
 
     <Feature Id="Main" Title="Vulna Agent" Level="1">

@@ -34,9 +34,11 @@ signed-policy enforcement.
 
 Windows software inventory can be collected two ways:
 
-- **VulnaAgent**, locally. No stored credential, sees per-user installs, reports
-  the OS build revision, and works on a laptop that is off the corporate network
-  when a scan window opens.
+- **VulnaAgent**, locally. No stored credential, reports the OS build revision,
+  and works on a laptop that is off the corporate network when a scan window
+  opens. It also sees per-user installs — Chrome installs that way by default —
+  for every user profile loaded at collection time. A user who has not signed in
+  since boot has an unloaded hive and is not covered.
 - **WinRM**, remotely from an eligible Linux Scout. Requires a stored
   administrator credential and network reachability at scan time.
 

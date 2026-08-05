@@ -6,31 +6,29 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"golang.org/x/sys/windows/registry"
 )
 
-// The uninstall keys Windows itself enumerates for Add/Remove Programs. The
-// 32-bit view is a separate key rather than a redirect, so both must be read; the
-// per-user hive is the one a remote credentialed read cannot see at all, because
-// it is only mounted for an interactively logged-on user.
-var uninstallSources = []struct {
-	hive         registry.Key
+// The machine-wide uninstall keys Windows itself enumerates for Add/Remove
+// Programs. The 32-bit view is a separate key rather than a redirect, so both
+// must be read.
+var machineUninstallSources = []struct {
 	path         string
 	architecture string
 }{
-	{registry.LOCAL_MACHINE, `SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall`, ArchX64},
-	{
-		registry.LOCAL_MACHINE,
-		`SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall`,
-		ArchX86,
-	},
-	{registry.CURRENT_USER, `SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall`, ArchX64},
-	{
-		registry.CURRENT_USER,
-		`SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall`,
-		ArchX86,
-	},
+	{`SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall`, ArchX64},
+	{`SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall`, ArchX86},
+}
+
+// The same two views, relative to a user hive under HKEY_USERS.
+var userUninstallSources = []struct {
+	suffix       string
+	architecture string
+}{
+	{`\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall`, ArchX64},
+	{`\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall`, ArchX86},
 }
 
 const currentVersionPath = `SOFTWARE\Microsoft\Windows NT\CurrentVersion`
@@ -80,27 +78,96 @@ func readOS() (RawOS, error) {
 func readPackages(ctx context.Context) ([]RawPackage, error) {
 	var packages []RawPackage
 	var failures []error
-	for _, source := range uninstallSources {
+
+	for _, source := range machineUninstallSources {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		found, err := readUninstallKey(ctx, source.hive, source.path, source.architecture)
+		found, err := readUninstallKey(ctx, registry.LOCAL_MACHINE, source.path, source.architecture)
 		if err != nil {
-			// A missing hive or view is normal — WOW6432Node does not exist on a
-			// 32-bit install, and HKCU is absent when running as a service with no
-			// interactive user. Record it and keep going: a partial inventory from
-			// the views that do exist is worth more than no inventory.
+			// A missing view is normal — WOW6432Node does not exist on a 32-bit
+			// install. Record it and keep going: a partial inventory from the
+			// views that do exist is worth more than no inventory.
 			failures = append(failures, fmt.Errorf("%s: %w", source.path, err))
 			continue
 		}
 		packages = append(packages, found...)
 	}
+
+	userPackages, userFailures := readUserPackages(ctx)
+	packages = append(packages, userPackages...)
+	failures = append(failures, userFailures...)
+
 	// Only fail when nothing at all could be read, which means the registry is
 	// genuinely unavailable rather than a view simply being absent.
 	if len(packages) == 0 && len(failures) > 0 {
 		return nil, fmt.Errorf("no software inventory could be read: %w", errors.Join(failures...))
 	}
 	return packages, nil
+}
+
+// readUserPackages collects per-user installs from every loaded user hive.
+//
+// This deliberately does not read HKEY_CURRENT_USER. The agent runs as
+// LocalSystem, so HKCU is SYSTEM's own profile — which has no installed software
+// — and reading it would silently miss every per-user install while appearing to
+// cover them. Per-user installs are not an edge case: Chrome installs that way by
+// default.
+//
+// HKEY_USERS exposes each *loaded* hive by SID, which covers logged-on users and
+// any service account with a live profile. A user who has never signed in since
+// boot has an unloaded hive and is not visible here; mounting NTUSER.DAT to reach
+// them would mean writing to other users' profiles, which a read-only collector
+// should not do.
+func readUserPackages(ctx context.Context) ([]RawPackage, []error) {
+	var packages []RawPackage
+	var failures []error
+
+	users, err := registry.OpenKey(registry.USERS, "", registry.ENUMERATE_SUB_KEYS)
+	if err != nil {
+		return nil, []error{fmt.Errorf("open HKEY_USERS: %w", err)}
+	}
+	defer users.Close()
+
+	sids, err := users.ReadSubKeyNames(-1)
+	if err != nil {
+		return nil, []error{fmt.Errorf("enumerate HKEY_USERS: %w", err)}
+	}
+	for _, sid := range sids {
+		if err := ctx.Err(); err != nil {
+			return packages, failures
+		}
+		if skipUserHive(sid) {
+			continue
+		}
+		for _, source := range userUninstallSources {
+			found, err := readUninstallKey(
+				ctx, registry.USERS, sid+source.suffix, source.architecture,
+			)
+			if err != nil {
+				// Most users have neither view; absence is the norm, not a fault.
+				continue
+			}
+			packages = append(packages, found...)
+		}
+	}
+	return packages, failures
+}
+
+// skipUserHive filters the HKEY_USERS entries that are not real user profiles.
+//
+// ".DEFAULT" is the template for new profiles, the "_Classes" hives are COM
+// registration rather than installed software, and the three well-known service
+// SIDs own no user-installed applications.
+func skipUserHive(sid string) bool {
+	if strings.HasSuffix(sid, "_Classes") || strings.EqualFold(sid, ".DEFAULT") {
+		return true
+	}
+	switch sid {
+	case "S-1-5-18", "S-1-5-19", "S-1-5-20": // LocalSystem, LocalService, NetworkService
+		return true
+	}
+	return false
 }
 
 func readUninstallKey(

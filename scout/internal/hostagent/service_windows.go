@@ -56,12 +56,14 @@ func (h *serviceHandler) Execute(
 	for {
 		select {
 		case code := <-done:
-			// The loop exited on its own — a local stop request, or a refusal by
-			// the orchestrator. Report stopped rather than letting the manager
-			// treat the exit as a crash and restart it in a loop.
+			// Both a local stop and an orchestrator refusal (a revoked endpoint)
+			// are terminal by design, so report a clean stop. A nonzero code here
+			// is a *Win32* error: it marks the service failed and fires the
+			// configured restart actions, reconnecting an endpoint that was just
+			// told to go away. The reason goes to the event log instead.
 			h.exitCode = code
 			changes <- svc.Status{State: svc.StopPending}
-			return false, uint32(code)
+			return false, 0
 		case request := <-requests:
 			switch request.Cmd {
 			case svc.Interrogate:
@@ -72,7 +74,7 @@ func (h *serviceHandler) Execute(
 				// Wait for the loop to finish so an in-flight result is uploaded
 				// or durably queued before the process goes away.
 				h.exitCode = <-done
-				return false, uint32(h.exitCode)
+				return false, 0
 			default:
 				// Unexpected controls are ignored: the service accepts only stop
 				// and shutdown, so anything else is not ours to act on.
