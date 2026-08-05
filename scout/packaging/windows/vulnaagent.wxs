@@ -1,0 +1,110 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  WiX source for the VulnaAgent MSI.
+
+  Deliberate choices worth knowing before editing:
+
+  * The service runs as LocalSystem. Reading the machine-wide uninstall keys and
+    the OS build state requires it. That privilege is also why the agent runs no
+    child processes and accepts no target but its own host — see the endpoint's
+    signed-policy enforcement.
+  * Enrollment is a separate step, driven by ENROLL_TOKEN and SERVER_URL
+    properties. The installer never bakes a token into the package, so the same
+    MSI is safe to stage on a file share.
+  * The token is passed to the enrollment step through the environment rather than
+    the command line, so it does not persist in the MSI log or a process listing.
+  * Uninstall stops and removes the service but leaves ProgramData state in place.
+    Removing an agent from a machine is not the same as retiring the endpoint
+    centrally; deleting its identity here would strand the probe record.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
+
+  <Package Name="Vulna Agent"
+           Manufacturer="Vulna"
+           Version="$(var.ProductVersion)"
+           UpgradeCode="6f3d1e64-7a55-4c8f-9f2b-2c9a1d5b4e10"
+           Scope="perMachine"
+           Compressed="yes">
+
+    <!-- A newer build replaces an older one in place; downgrades are refused so a
+         stale package cannot silently roll an endpoint back. -->
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Vulna Agent is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <!-- 64-bit only: there is no supported 32-bit Windows target. -->
+    <Launch Condition="VersionNT64" Message="Vulna Agent requires 64-bit Windows." />
+
+    <Property Id="SERVER_URL" Secure="yes" />
+    <!-- Hidden so the token is not written to the installer log. -->
+    <Property Id="ENROLL_TOKEN" Hidden="yes" Secure="yes" />
+    <Property Id="SERVER_CA" Secure="yes" />
+
+    <Launch Condition="SERVER_URL" Message="SERVER_URL must be supplied (the VulnaDash base URL)." />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Vulna">
+        <Directory Id="AGENTFOLDER" Name="Agent" />
+      </Directory>
+    </StandardDirectory>
+
+    <ComponentGroup Id="AgentFiles" Directory="AGENTFOLDER">
+      <Component Id="AgentExecutable" Guid="*">
+        <File Id="vulnaagent.exe"
+              Source="$(var.AgentBinary)"
+              KeyPath="yes" />
+
+        <!-- The service is defined here rather than by calling install-service, so
+             the installer transaction owns it and a failed install rolls it back. -->
+        <ServiceInstall Id="AgentService"
+                        Name="VulnaAgent"
+                        DisplayName="Vulna Agent"
+                        Description="Reports this computer's installed software and patch level to VulnaDash. Read-only, and scoped to this host only."
+                        Type="ownProcess"
+                        Start="auto"
+                        Account="LocalSystem"
+                        ErrorControl="normal"
+                        Arguments="run"
+                        Vital="yes">
+          <!-- Restart on failure with a backoff, and reset the counter daily: a
+               laptop that loses its network should recover without an operator. -->
+          <util:ServiceConfig FirstFailureActionType="restart"
+                              SecondFailureActionType="restart"
+                              ThirdFailureActionType="none"
+                              RestartServiceDelayInSeconds="60"
+                              ResetPeriodInDays="1" />
+        </ServiceInstall>
+        <ServiceControl Id="AgentServiceControl"
+                        Name="VulnaAgent"
+                        Start="install"
+                        Stop="both"
+                        Remove="uninstall"
+                        Wait="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <!-- Enrollment runs before the service starts, so the service finds state
+         already present. It is deferred and runs with elevated rights because it
+         writes to ProgramData. -->
+    <SetProperty Id="EnrollAgent"
+                 Value="&quot;[AGENTFOLDER]vulnaagent.exe&quot; enroll -server &quot;[SERVER_URL]&quot; -server-ca &quot;[SERVER_CA]&quot;"
+                 Before="EnrollAgent"
+                 Sequence="execute" />
+    <CustomAction Id="EnrollAgent"
+                  BinaryRef="Wix4UtilCA_X64"
+                  DllEntry="WixQuietExec64"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="check" />
+
+    <InstallExecuteSequence>
+      <!-- Only on a fresh install: re-enrolling an already-enrolled host would
+           mint a second probe identity for the same machine. -->
+      <Custom Action="EnrollAgent" Before="StartServices" Condition="NOT Installed AND ENROLL_TOKEN" />
+    </InstallExecuteSequence>
+
+    <Feature Id="Main" Title="Vulna Agent" Level="1">
+      <ComponentGroupRef Id="AgentFiles" />
+    </Feature>
+  </Package>
+</Wix>

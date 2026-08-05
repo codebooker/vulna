@@ -15,11 +15,38 @@ untested one. The machine-readable version is
 
 This host matrix applies to the central appliance and Linux endpoint tooling.
 The signed Scout and Relay release artifacts target Linux `amd64` and `arm64`.
-There is currently no native Windows or macOS Scout/Relay service installer.
+There is no native Windows or macOS Scout/Relay service installer, and there is
+no plan for one: a Scout assesses a network, and that role is served from Linux.
 
-Windows, macOS, and other platforms remain usable as browser clients and scan
-targets. Windows software inventory is collected remotely over WinRM from an
-eligible Linux Scout; it does not require a Windows Vulna agent.
+macOS and other platforms remain usable as browser clients and scan targets.
+
+## VulnaAgent (Windows endpoints)
+
+| Platform | Versions | Architectures | Tier |
+|---|---|---|---|
+| Windows 10 / 11 | current servicing channels | `amd64`, `arm64` | pre-release |
+| Windows Server | 2019, 2022 | `amd64` | pre-release |
+
+VulnaAgent is a **self-scoped** endpoint: it inventories only the host it is
+installed on, holds no network scope, and ships no scanner. It is not a Scout and
+cannot assess a network — see [architecture](architecture.md) and the endpoint's
+signed-policy enforcement.
+
+Windows software inventory can be collected two ways:
+
+- **VulnaAgent**, locally. No stored credential, sees per-user installs, reports
+  the OS build revision, and works on a laptop that is off the corporate network
+  when a scan window opens.
+- **WinRM**, remotely from an eligible Linux Scout. Requires a stored
+  administrator credential and network reachability at scan time.
+
+Neither is required for the other. An asset reconciles to a single record whichever
+source reports it.
+
+> Installed-update (KB) collection is not implemented yet. The agent reports the
+> OS build and update build revision, which is what distinguishes a patched
+> release from an unpatched one; per-KB reporting will land with MSRC advisory
+> ingestion, since until then there is nothing to correlate it against.
 
 ## Container runtime
 

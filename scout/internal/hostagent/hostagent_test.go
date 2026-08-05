@@ -166,3 +166,33 @@ func TestWorkflowRegistersOnlyTheInventoryPlugin(t *testing.T) {
 		t.Errorf("plugin name = %q", name)
 	}
 }
+
+func TestServiceCommandsAreRefusedOffWindows(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("service installation is supported on this platform")
+	}
+	for _, command := range []string{"install-service", "uninstall-service"} {
+		var stdout, stderr bytes.Buffer
+		if code := Execute([]string{command}, &stdout, &stderr); code != 1 {
+			t.Errorf("Execute(%q) = %d, want 1", command, code)
+		}
+		if !strings.Contains(stderr.String(), "Windows") {
+			t.Errorf("stderr for %q = %q, want it to name the platform requirement",
+				command, stderr.String())
+		}
+	}
+}
+
+func TestUsageListsEveryCommandExecuteAccepts(t *testing.T) {
+	var usageOut bytes.Buffer
+	usage(&usageOut)
+
+	// A command that exists but is undocumented is a command nobody runs.
+	for _, command := range []string{
+		"enroll", "run", "status", "install-service", "uninstall-service", "version",
+	} {
+		if !strings.Contains(usageOut.String(), command) {
+			t.Errorf("usage does not mention %q: %s", command, usageOut.String())
+		}
+	}
+}

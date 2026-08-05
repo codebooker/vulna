@@ -61,6 +61,10 @@ func Execute(args []string, stdout, stderr io.Writer) int {
 		return runRun(args[1:], stdout, stderr)
 	case "status":
 		return runStatus(args[1:], stdout, stderr)
+	case "install-service":
+		return runInstallService(stdout, stderr)
+	case "uninstall-service":
+		return runUninstallService(stdout, stderr)
 	case "-h", "--help", "help":
 		usage(stdout)
 		return 0
@@ -72,7 +76,42 @@ func Execute(args []string, stdout, stderr io.Writer) int {
 }
 
 func usage(w io.Writer) {
-	fmt.Fprintln(w, "usage: vulnaagent <enroll|run|status|version> [flags]")
+	fmt.Fprintln(
+		w,
+		"usage: vulnaagent <enroll|run|status|install-service|uninstall-service|version> [flags]",
+	)
+}
+
+// runInstallService registers the service. It is invoked by the installer, which
+// is why it takes no flags: the path it registers must be the binary actually
+// running, not one an operator retyped.
+func runInstallService(stdout, stderr io.Writer) int {
+	if !serviceSupported() {
+		fmt.Fprintln(stderr, "vulnaagent: services are only supported on Windows")
+		return 1
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		fmt.Fprintf(stderr, "vulnaagent: cannot determine own path: %v\n", err)
+		return 1
+	}
+	if err := InstallService(executable, stdout); err != nil {
+		fmt.Fprintf(stderr, "vulnaagent: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func runUninstallService(stdout, stderr io.Writer) int {
+	if !serviceSupported() {
+		fmt.Fprintln(stderr, "vulnaagent: services are only supported on Windows")
+		return 1
+	}
+	if err := UninstallService(stdout); err != nil {
+		fmt.Fprintf(stderr, "vulnaagent: %v\n", err)
+		return 1
+	}
+	return 0
 }
 
 // DefaultStateDir is where enrollment material and cached policy live.
@@ -218,6 +257,24 @@ func runRun(args []string, stdout, stderr io.Writer) int {
 	}
 
 	cfg := loadConfig(*server, *stateDir, *serverCA)
+
+	// Under a service manager, stop requests arrive through the platform's own
+	// control channel rather than as a signal, so the service path supplies its
+	// own cancellation and calls Serve directly.
+	if handled, code := runAsServiceIfManaged(cfg, stdout, stderr); handled {
+		return code
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return Serve(ctx, cfg, stdout, stderr)
+}
+
+// Serve runs the agent until “ctx“ is cancelled or a stop is requested locally.
+//
+// Both the console path and the Windows service path funnel through here, so
+// there is exactly one description of what running the agent means.
+func Serve(ctx context.Context, cfg config.Config, stdout, stderr io.Writer) int {
 	store, err := storage.New(cfg.StateDir)
 	if err != nil {
 		fmt.Fprintf(stderr, "vulnaagent: %v\n", err)
@@ -261,9 +318,6 @@ func runRun(args []string, stdout, stderr io.Writer) int {
 		// the difference between a delayed result and a lost one.
 		host.SetQueue(q)
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 
 	if err := host.SyncPolicy(ctx); err != nil {
 		fmt.Fprintf(stderr, "vulnaagent: initial policy sync failed: %v\n", err)
