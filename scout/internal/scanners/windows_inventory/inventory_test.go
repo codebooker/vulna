@@ -6,6 +6,8 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -421,5 +423,53 @@ func TestPEMachineRejectsMalformedImages(t *testing.T) {
 	binary.LittleEndian.PutUint32(huge[0x3c:0x40], 0x7fffffff)
 	if _, err := peMachineFromReader(bytes.NewReader(huge)); err == nil {
 		t.Error("out-of-range PE offset should be refused")
+	}
+}
+
+func TestParseExecutableReferenceHandlesRealRegistryValues(t *testing.T) {
+	// The first two are verbatim from a real Windows 11 LTSC host.
+	cases := map[string]string{
+		`C:\Program Files\Google\Chrome\Application\chrome.exe,0`:                                                                                      `C:\Program Files\Google\Chrome\Application\chrome.exe`,
+		`"C:\Program Files\Google\Chrome\Application\151.0.7922.76\Installer\setup.exe" --uninstall --channel=stable --system-level --verbose-logging`: `C:\Program Files\Google\Chrome\Application\151.0.7922.76\Installer\setup.exe`,
+		`C:\Program Files\App\app.exe`: `C:\Program Files\App\app.exe`,
+		`  C:\App\a.exe , 3 `:          `C:\App\a.exe`,
+		`"C:\App\a.exe"`:               `C:\App\a.exe`,
+		// Not executables: discarded rather than guessed at.
+		`C:\Windows\System32\shell32.dll,42`: "",
+		`C:\App\icon.ico`:                    "",
+		"":                                   "",
+		`MsiExec.exe /X{GUID}`:               "",
+	}
+	for raw, want := range cases {
+		if got := ParseExecutableReference(raw); got != want {
+			t.Errorf("ParseExecutableReference(%q)\n  = %q\n want %q", raw, got, want)
+		}
+	}
+}
+
+// End-to-end over the real shape: a DisplayIcon-style reference to an x64 binary
+// must resolve to x64, which is what the registry view got wrong.
+func TestIconReferenceToAnX64BinaryResolvesToX64(t *testing.T) {
+	dir := t.TempDir()
+	exe := filepath.Join(dir, "chrome.exe")
+	if err := os.WriteFile(exe, fakePE(peMachineAMD64, 0x80), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	resolved := ParseExecutableReference(exe + ",0")
+	if resolved != exe {
+		t.Fatalf("path = %q, want %q", resolved, exe)
+	}
+	file, err := os.Open(resolved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	machine, err := peMachineFromReader(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if arch := ArchitectureFromPEMachine(machine); arch != ArchX64 {
+		t.Errorf("architecture = %q, want %q", arch, ArchX64)
 	}
 }

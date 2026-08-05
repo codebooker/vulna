@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"net/netip"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -383,6 +384,34 @@ func parseSingleAddress(target string) (netip.Addr, error) {
 		return netip.Addr{}, fmt.Errorf("inventory target %q must be a single address", target)
 	}
 	return prefix.Addr(), nil
+}
+
+// ParseExecutableReference extracts an .exe path from a registry value.
+//
+// Registry values that point at a binary come in several shapes: a bare path, a
+// path with an icon index ("...\\chrome.exe,0"), or a quoted path followed by
+// arguments ("...\\setup.exe" --uninstall). Returns "" for anything that is not
+// an executable, so a .dll or .ico reference is discarded rather than guessed at.
+func ParseExecutableReference(raw string) string {
+	candidate := strings.TrimSpace(raw)
+	if candidate == "" {
+		return ""
+	}
+	if strings.HasPrefix(candidate, `"`) {
+		// A quoted path may be followed by arguments.
+		if end := strings.Index(candidate[1:], `"`); end >= 0 {
+			candidate = candidate[1 : end+1]
+		}
+	} else if comma := strings.LastIndex(candidate, ","); comma > 0 &&
+		strings.EqualFold(filepath.Ext(strings.TrimSpace(candidate[:comma])), ".exe") {
+		// An icon index.
+		candidate = candidate[:comma]
+	}
+	candidate = strings.TrimSpace(strings.Trim(candidate, `"`))
+	if !strings.EqualFold(filepath.Ext(candidate), ".exe") {
+		return ""
+	}
+	return candidate
 }
 
 // peMachineFromReader reads the COFF machine field from a PE image.

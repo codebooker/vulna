@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"golang.org/x/sys/windows/registry"
@@ -243,23 +242,38 @@ func resolveArchitecture(entry registry.Key, viewArchitecture string) string {
 
 // executablePath finds a binary to inspect for an uninstall entry.
 //
-// DisplayIcon usually points straight at the application's main executable, and
-// carries an optional ",<index>" icon suffix. Anything that is not a .exe is
-// ignored rather than guessed at.
+// DisplayIcon usually points straight at the application's main executable;
+// UninstallString is the fallback, though it often names an installer stub rather
+// than the application. Both may be REG_EXPAND_SZ containing %ProgramFiles% and
+// both may carry quotes, arguments, or an icon index, so each candidate is
+// expanded and trimmed before use. Anything that is not an existing .exe is
+// discarded rather than guessed at.
 func executablePath(entry registry.Key) string {
-	icon := strings.TrimSpace(stringValue(entry, "DisplayIcon"))
-	if icon == "" {
+	for _, value := range []string{"DisplayIcon", "UninstallString"} {
+		if path := cleanExecutablePath(stringValue(entry, value)); path != "" {
+			return path
+		}
+	}
+	return ""
+}
+
+func cleanExecutablePath(raw string) string {
+	// An unexpanded REG_EXPAND_SZ would fail to open and silently cost us the
+	// real architecture, which is the whole point of reading the binary.
+	candidate := strings.TrimSpace(raw)
+	if expanded, err := registry.ExpandString(candidate); err == nil && expanded != "" {
+		candidate = expanded
+	}
+	// The shape parsing is portable and unit-tested; only the filesystem check
+	// belongs here.
+	candidate = ParseExecutableReference(candidate)
+	if candidate == "" {
 		return ""
 	}
-	icon = strings.Trim(icon, `"`)
-	if comma := strings.LastIndex(icon, ","); comma > 0 {
-		icon = icon[:comma]
-	}
-	icon = strings.TrimSpace(strings.Trim(icon, `"`))
-	if !strings.EqualFold(filepath.Ext(icon), ".exe") {
+	if info, err := os.Stat(candidate); err != nil || info.IsDir() {
 		return ""
 	}
-	return icon
+	return candidate
 }
 
 // isTrueDword reports whether a DWORD flag is set to any nonzero value.
