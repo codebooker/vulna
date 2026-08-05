@@ -318,6 +318,8 @@ _WINDOWS_EDITIONS = frozenset(
 )
 # A Windows feature release, e.g. "23H2" or "1809".
 _WINDOWS_RELEASE = re.compile(r"^(?:\d{2}h[12]|\d{4})$")
+# A four-digit servicing year, as used by the LTSC editions.
+_SERVICING_YEAR = re.compile(r"^\d{4}$")
 
 
 # Windows 11 never updated the registry ProductName — it still reads "Windows 10".
@@ -356,9 +358,22 @@ def windows_os_candidates(name: str, version: str | None = None) -> list[str]:
     else:
         base_tokens = tokens
 
+    # A servicing year is not product identity on client Windows: "Windows 10
+    # Enterprise LTSC 2024" is the 2024 servicing branch of Windows 10, indexed
+    # as plain windows_10. On Windows Server the year *is* the product
+    # ("Windows Server 2022"), so this only applies when the second token is the
+    # client version number.
+    if len(base_tokens) > 1 and base_tokens[1] in ("10", "11"):
+        base_tokens = base_tokens[:2] + [
+            t for t in base_tokens[2:] if not _SERVICING_YEAR.match(t)
+        ]
+
     base = "_".join(base_tokens)
     # Correct "windows_10" to "windows_11" when the build says so, or every
     # Windows 11 host correlates against the wrong product and reports nothing.
+    # Microsoft never updated the registry ProductName, and the LTSC editions
+    # compound it: build 26100 ships as "Windows 10 Enterprise LTSC 2024" but is
+    # Windows 11 24H2.
     if base == "windows_10" and _build_number(version) >= _WINDOWS_11_MIN_BUILD:
         base = "windows_11"
     candidates: list[str] = []

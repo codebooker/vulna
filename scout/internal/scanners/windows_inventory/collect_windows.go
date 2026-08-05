@@ -6,6 +6,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 
 	"golang.org/x/sys/windows/registry"
@@ -195,16 +197,75 @@ func readUninstallKey(
 			continue
 		}
 		packages = append(packages, RawPackage{
-			DisplayName:     stringValue(entry, "DisplayName"),
-			DisplayVersion:  stringValue(entry, "DisplayVersion"),
-			Publisher:       stringValue(entry, "Publisher"),
-			InstallDate:     stringValue(entry, "InstallDate"),
-			Architecture:    architecture,
-			SystemComponent: integerValue(entry, "SystemComponent") == "1",
+			DisplayName:    stringValue(entry, "DisplayName"),
+			DisplayVersion: stringValue(entry, "DisplayVersion"),
+			Publisher:      stringValue(entry, "Publisher"),
+			InstallDate:    stringValue(entry, "InstallDate"),
+			// Prefer the binary's own machine type; the registry view is only a
+			// fallback because it describes where the entry lives, not what the
+			// application is.
+			Architecture: resolveArchitecture(entry, architecture),
+			// Any nonzero value hides the entry from Add/Remove Programs, not
+			// just 1.
+			SystemComponent: isTrueDword(entry, "SystemComponent"),
 		})
 		entry.Close()
 	}
 	return packages, nil
+}
+
+// resolveArchitecture reports the application's real machine type where it can
+// be determined, falling back to the registry view.
+//
+// The view is a poor proxy: 64-bit Chrome and 64-bit Edge both register under
+// WOW6432Node, so a view-derived label calls the two most common applications on
+// a Windows desktop 32-bit. Reading the PE header of the binary the entry points
+// at is cheap and correct.
+func resolveArchitecture(entry registry.Key, viewArchitecture string) string {
+	path := executablePath(entry)
+	if path == "" {
+		return viewArchitecture
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return viewArchitecture
+	}
+	defer file.Close()
+	machine, err := peMachineFromReader(file)
+	if err != nil {
+		return viewArchitecture
+	}
+	if resolved := ArchitectureFromPEMachine(machine); resolved != "" {
+		return resolved
+	}
+	return viewArchitecture
+}
+
+// executablePath finds a binary to inspect for an uninstall entry.
+//
+// DisplayIcon usually points straight at the application's main executable, and
+// carries an optional ",<index>" icon suffix. Anything that is not a .exe is
+// ignored rather than guessed at.
+func executablePath(entry registry.Key) string {
+	icon := strings.TrimSpace(stringValue(entry, "DisplayIcon"))
+	if icon == "" {
+		return ""
+	}
+	icon = strings.Trim(icon, `"`)
+	if comma := strings.LastIndex(icon, ","); comma > 0 {
+		icon = icon[:comma]
+	}
+	icon = strings.TrimSpace(strings.Trim(icon, `"`))
+	if !strings.EqualFold(filepath.Ext(icon), ".exe") {
+		return ""
+	}
+	return icon
+}
+
+// isTrueDword reports whether a DWORD flag is set to any nonzero value.
+func isTrueDword(key registry.Key, name string) bool {
+	value, _, err := key.GetIntegerValue(name)
+	return err == nil && value != 0
 }
 
 // stringValue reads a string value, treating any absent or wrong-typed value as

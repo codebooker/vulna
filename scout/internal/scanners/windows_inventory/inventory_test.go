@@ -1,7 +1,9 @@
 package windows_inventory
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -362,5 +364,62 @@ func TestDuplicateKeepsTheFirstWhenTheSecondIsNewer(t *testing.T) {
 	}
 	if len(packages) != 1 || packages[0].Version != "23.01" {
 		t.Errorf("got %+v, want a single entry at 23.01", packages)
+	}
+}
+
+// fakePE builds a minimal PE image carrying a given machine type.
+func fakePE(machine uint16, peOffset uint32) []byte {
+	size := int(peOffset) + 8
+	if size < 64 {
+		size = 64
+	}
+	buf := make([]byte, size)
+	buf[0], buf[1] = 'M', 'Z'
+	binary.LittleEndian.PutUint32(buf[0x3c:0x40], peOffset)
+	copy(buf[peOffset:], []byte{'P', 'E', 0, 0})
+	binary.LittleEndian.PutUint16(buf[peOffset+4:], machine)
+	return buf
+}
+
+func TestPEMachineIdentifiesRealArchitecture(t *testing.T) {
+	cases := map[uint16]string{
+		peMachineAMD64: ArchX64,
+		peMachineI386:  ArchX86,
+		peMachineARM64: ArchARM64,
+	}
+	for machine, want := range cases {
+		got, err := peMachineFromReader(bytes.NewReader(fakePE(machine, 0x80)))
+		if err != nil {
+			t.Fatalf("machine %#x: %v", machine, err)
+		}
+		if arch := ArchitectureFromPEMachine(got); arch != want {
+			t.Errorf("machine %#x -> %q, want %q", machine, arch, want)
+		}
+	}
+	// An unrecognized machine yields no opinion, so the caller keeps its fallback.
+	if arch := ArchitectureFromPEMachine(0x1234); arch != "" {
+		t.Errorf("unknown machine returned %q, want empty", arch)
+	}
+}
+
+func TestPEMachineRejectsMalformedImages(t *testing.T) {
+	bad := map[string][]byte{
+		"empty":            {},
+		"truncated":        {'M', 'Z'},
+		"not a PE":         make([]byte, 64),
+		"bad signature":    append(fakePE(peMachineAMD64, 0x80)[:0x80], 'X', 'X', 0, 0, 0, 0),
+		"offset past file": fakePE(peMachineAMD64, 0x40)[:0x40],
+	}
+	for name, raw := range bad {
+		if _, err := peMachineFromReader(bytes.NewReader(raw)); err == nil {
+			t.Errorf("%s: expected an error", name)
+		}
+	}
+	// An absurd header offset must be refused rather than chased.
+	huge := make([]byte, 64)
+	huge[0], huge[1] = 'M', 'Z'
+	binary.LittleEndian.PutUint32(huge[0x3c:0x40], 0x7fffffff)
+	if _, err := peMachineFromReader(bytes.NewReader(huge)); err == nil {
+		t.Error("out-of-range PE offset should be refused")
 	}
 }

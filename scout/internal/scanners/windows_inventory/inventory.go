@@ -15,9 +15,11 @@ package windows_inventory
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/netip"
 	"strconv"
 	"strings"
@@ -40,12 +42,41 @@ const (
 	maxArchitectureLength = 64
 )
 
-// Architecture labels, matching the values the WinRM collector reports so both
-// sources describe the same package the same way.
+// Architecture labels. The x86/x64 spelling matches what the WinRM collector
+// reports, so one product inventoried by either route lands on the same row
+// rather than splitting its history.
 const (
-	ArchX64 = "x64"
-	ArchX86 = "x86"
+	ArchX64     = "x64"
+	ArchX86     = "x86"
+	ArchARM64   = "arm64"
+	ArchUnknown = "unknown"
 )
+
+// PE machine identifiers, from the COFF header.
+const (
+	peMachineI386  = 0x014c
+	peMachineAMD64 = 0x8664
+	peMachineARM64 = 0xaa64
+)
+
+// ArchitectureFromPEMachine maps a COFF machine value to an architecture label.
+//
+// Reading it from the binary is the only honest way to get this. Which registry
+// view an entry lives in says nothing about the application's bitness: 64-bit
+// Chrome and 64-bit Edge both register under WOW6432Node, so inferring from the
+// view labels the two most common applications on a Windows desktop backwards.
+func ArchitectureFromPEMachine(machine uint16) string {
+	switch machine {
+	case peMachineAMD64:
+		return ArchX64
+	case peMachineI386:
+		return ArchX86
+	case peMachineARM64:
+		return ArchARM64
+	default:
+		return ""
+	}
+}
 
 // RawPackage is one installed-software entry exactly as a platform collector
 // found it. No interpretation has happened yet.
@@ -353,3 +384,34 @@ func parseSingleAddress(target string) (netip.Addr, error) {
 	}
 	return prefix.Addr(), nil
 }
+
+// peMachineFromReader reads the COFF machine field from a PE image.
+//
+// Only the DOS header, the PE offset, and the two bytes of the machine field are
+// read, so this touches a few hundred bytes at fixed offsets and never parses
+// attacker-influenced structure beyond them.
+func peMachineFromReader(r io.ReaderAt) (uint16, error) {
+	var dos [64]byte
+	if _, err := r.ReadAt(dos[:], 0); err != nil {
+		return 0, err
+	}
+	if dos[0] != 'M' || dos[1] != 'Z' {
+		return 0, errors.New("not a PE image")
+	}
+	// e_lfanew at 0x3c points at the PE signature.
+	peOffset := int64(binary.LittleEndian.Uint32(dos[0x3c:0x40]))
+	if peOffset <= 0 || peOffset > peMaxHeaderOffset {
+		return 0, errors.New("PE header offset is out of range")
+	}
+	var header [6]byte
+	if _, err := r.ReadAt(header[:], peOffset); err != nil {
+		return 0, err
+	}
+	if string(header[:4]) != "PE\x00\x00" {
+		return 0, errors.New("PE signature not found")
+	}
+	return binary.LittleEndian.Uint16(header[4:6]), nil
+}
+
+// A PE header sits near the start of the file; anything further out is not one.
+const peMaxHeaderOffset = 1 << 20
