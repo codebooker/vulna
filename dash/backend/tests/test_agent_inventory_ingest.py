@@ -7,11 +7,12 @@ import uuid
 from datetime import UTC, datetime
 
 from app.core.config import get_settings
-from app.models.asset import Asset
+from app.models.asset import Asset, AssetIdentifier
 from app.models.cve import CveProductIndex, CveRecord
 from app.models.enums import (
     AssetType,
     FindingType,
+    IdentifierType,
     ProbeKind,
     ProbeStatus,
     Severity,
@@ -218,3 +219,113 @@ async def test_a_scout_cannot_report_local_inventory(
 
     assert upload.status_code == 422, upload.text
     assert "VulnaAgent" in upload.text
+
+
+async def test_dispatch_endpoint_creates_the_agents_asset_on_first_use(
+    client: AsyncClient,
+    admin_headers: dict[str, str],
+    db_session: AsyncSession,
+    organization: Organization,
+) -> None:
+    """A freshly imaged host has no asset, so the endpoint has to make one.
+
+    It is keyed by an agent_id identifier, which reconciliation weights as a strong
+    unique match — so a later network discovery of the same machine converges on
+    this asset instead of creating a duplicate.
+    """
+    agent, _ = await _agent_topology(db_session, organization)
+    # Remove the fixture's asset so this starts from a genuinely bare host.
+    for existing in (
+        await db_session.execute(select(Asset).where(Asset.site_id == agent.site_id))
+    ).scalars().all():
+        await db_session.delete(existing)
+    await db_session.commit()
+
+    created = await client.post(
+        "/api/v1/jobs/agent-inventory",
+        json={"probe_id": str(agent.id)},
+        headers=admin_headers,
+    )
+
+    assert created.status_code == 201, created.text
+    job = created.json()
+    assert job["requested_targets_json"] == ["127.0.0.1/32"]
+
+    identifier = await db_session.scalar(
+        select(AssetIdentifier).where(
+            AssetIdentifier.identifier_type == IdentifierType.AGENT_ID,
+            AssetIdentifier.identifier_value == str(agent.id),
+        )
+    )
+    assert identifier is not None
+    assert identifier.confidence == 100
+
+    asset = await db_session.get(Asset, identifier.asset_id)
+    assert asset is not None
+    assert asset.canonical_name == "laptop-4471"
+    assert asset.asset_type is AssetType.WORKSTATION
+
+
+async def test_dispatch_endpoint_reuses_the_same_asset(
+    client: AsyncClient,
+    admin_headers: dict[str, str],
+    db_session: AsyncSession,
+    organization: Organization,
+) -> None:
+    agent, _ = await _agent_topology(db_session, organization)
+    await db_session.commit()
+
+    first = await client.post(
+        "/api/v1/jobs/agent-inventory",
+        json={"probe_id": str(agent.id)},
+        headers=admin_headers,
+    )
+    second = await client.post(
+        "/api/v1/jobs/agent-inventory",
+        json={"probe_id": str(agent.id)},
+        headers=admin_headers,
+    )
+
+    assert first.status_code == 201, first.text
+    assert second.status_code == 201, second.text
+    # Repeated inventory runs describe one machine, not a new one each time.
+    assert first.json()["asset_id"] == second.json()["asset_id"]
+
+
+async def test_dispatch_endpoint_refuses_an_unapproved_endpoint(
+    client: AsyncClient,
+    admin_headers: dict[str, str],
+    db_session: AsyncSession,
+    organization: Organization,
+) -> None:
+    agent, _ = await _agent_topology(db_session, organization)
+    agent.status = ProbeStatus.PENDING_ENROLLMENT
+    await db_session.commit()
+
+    response = await client.post(
+        "/api/v1/jobs/agent-inventory",
+        json={"probe_id": str(agent.id)},
+        headers=admin_headers,
+    )
+
+    assert response.status_code == 409, response.text
+
+
+async def test_dispatch_endpoint_refuses_a_scout(
+    client: AsyncClient,
+    admin_headers: dict[str, str],
+    db_session: AsyncSession,
+    organization: Organization,
+) -> None:
+    agent, _ = await _agent_topology(db_session, organization)
+    agent.kind = ProbeKind.SCOUT
+    await db_session.commit()
+
+    response = await client.post(
+        "/api/v1/jobs/agent-inventory",
+        json={"probe_id": str(agent.id)},
+        headers=admin_headers,
+    )
+
+    assert response.status_code == 422, response.text
+    assert "VulnaAgent" in response.text

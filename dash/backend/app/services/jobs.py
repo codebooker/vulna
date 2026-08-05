@@ -23,6 +23,7 @@ from app.core.config import Settings
 from app.models.asset import Asset, AssetIdentifier
 from app.models.credential import CredentialUsageAudit
 from app.models.enums import (
+    AssetType,
     CredentialProtocol,
     CredentialUsageStatus,
     IdentifierType,
@@ -621,6 +622,58 @@ async def create_scan_job(
 # stage/plugin pair is what binds the uploaded result to authorized work.
 AGENT_INVENTORY_STAGE = "inventory"
 AGENT_INVENTORY_PLUGIN = "windows_inventory"
+
+
+async def resolve_agent_asset(session: AsyncSession, probe: Probe, *, now: datetime) -> Asset:
+    """Return the asset representing an agent's own host, creating it if needed.
+
+    An agent is installed on exactly one machine, so its asset is not something an
+    operator should have to nominate — on a freshly imaged host there is nothing to
+    nominate yet, because no discovery has ever seen it.
+
+    The asset is keyed by an ``agent_id`` identifier carrying the probe id. That
+    identifier type is weighted as a strong unique match by reconciliation, so when
+    discovery later finds the same machine by IP or MAC the two converge on one
+    asset instead of producing a duplicate.
+    """
+    existing = await session.scalar(
+        select(Asset)
+        .join(AssetIdentifier, AssetIdentifier.asset_id == Asset.id)
+        .where(
+            Asset.organization_id == probe.organization_id,
+            AssetIdentifier.identifier_type == IdentifierType.AGENT_ID,
+            AssetIdentifier.identifier_value == str(probe.id),
+        )
+    )
+    if existing is not None:
+        return existing
+
+    asset = Asset(
+        organization_id=probe.organization_id,
+        site_id=probe.site_id,
+        # The probe name is the agent's reported hostname for any fleet-enrolled
+        # endpoint, which is the most recognizable label available here.
+        canonical_name=probe.name,
+        asset_type=AssetType.WORKSTATION,
+        # An agent reports on itself, so its identity is not inferred.
+        identity_confidence=100,
+        first_seen_at=now,
+        last_seen_at=now,
+    )
+    session.add(asset)
+    await session.flush()
+    session.add(
+        AssetIdentifier(
+            asset_id=asset.id,
+            identifier_type=IdentifierType.AGENT_ID,
+            identifier_value=str(probe.id),
+            confidence=100,
+            first_seen_at=now,
+            last_seen_at=now,
+        )
+    )
+    await session.flush()
+    return asset
 
 
 async def create_agent_inventory_job(
