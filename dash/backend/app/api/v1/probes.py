@@ -17,6 +17,8 @@ import base64
 import contextlib
 import hashlib
 import json
+import re
+import secrets
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Annotated
@@ -39,6 +41,7 @@ from app.models.enums import (
     ActorType,
     CredentialTestStatus,
     CredentialUsageStatus,
+    EnrollmentTokenStatus,
     JobMode,
     JobStatus,
     ProbeStatus,
@@ -56,6 +59,7 @@ from app.schemas.enrollment import (
     EnrollmentCommandResponse,
     EnrollmentTokenCreate,
     EnrollmentTokenCreated,
+    EnrollmentTokenRead,
     EnrollRequest,
     EnrollResponse,
 )
@@ -76,7 +80,12 @@ from app.services import pentest as pentest_service
 from app.services import reaper, workflow_dispatch
 from app.services.audit import record_audit
 from app.services.ca import CertificateAuthorityError, certificate_fingerprint, get_ca
-from app.services.enrollment import generate_token, hash_token
+from app.services.enrollment import (
+    expiry_for_ttl,
+    generate_token,
+    hash_token,
+    token_status,
+)
 from app.services.findings import ingest_findings
 from app.services.ingest import ingest_nmap_result, store_scan_artifact
 from app.services.nmap_parser import NmapParseError
@@ -125,6 +134,61 @@ _TERMINAL_ATTEMPT_STATUSES = {
     "expired",
     "rejected_by_probe",
 }
+
+
+_UNSAFE_HOSTNAME_CHARS = re.compile(r"[^A-Za-z0-9._-]+")
+
+# Stored cap meaning "no limit". See EnrollmentToken.max_enrollments.
+_UNLIMITED_ENROLLMENTS = 0
+
+
+def _enrolled_probe_name(token: EnrollmentToken, hostname: str | None) -> str:
+    """Choose the display name for a newly enrolled probe.
+
+    A single-use token names exactly one probe, so the administrator's chosen name
+    is honored verbatim — existing behavior. A token that enrolls many endpoints
+    cannot work that way: every probe in the fleet would share one name. There the
+    endpoint's self-reported hostname is preferred, with a random discriminator as
+    the fallback so a hundred nameless agents are still individually identifiable.
+
+    The hostname is display metadata only. It is sanitized and length-bounded, and
+    nothing derives authority from it — the kind, site, and scope all come from
+    the token and the administrator.
+    """
+    if token.max_enrollments == 1:
+        return token.probe_name
+    cleaned = _UNSAFE_HOSTNAME_CHARS.sub("-", (hostname or "").strip()).strip("-._")[:255]
+    return cleaned or f"{token.probe_name[:240]}-{secrets.token_hex(4)}"
+
+
+def _utc(value: datetime | None) -> datetime | None:
+    """Force a timestamp to be timezone-aware UTC.
+
+    A value just assigned in this request is aware, while the same value read back
+    from the database can be naive. Without normalizing, the identical token
+    serializes two different ways depending on whether the row was cached.
+    """
+    if value is None:
+        return None
+    return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+
+
+def _serialize_enrollment_token(token: EnrollmentToken, now: datetime) -> EnrollmentTokenRead:
+    return EnrollmentTokenRead(
+        id=token.id,
+        site_id=token.site_id,
+        probe_name=token.probe_name,
+        probe_kind=token.probe_kind,
+        description=token.description,
+        short_code=token.short_code,
+        status=token_status(token, now),
+        expires_at=_utc(token.expires_at),
+        max_enrollments=token.max_enrollments or None,
+        enrollment_count=token.enrollment_count,
+        revoked_at=_utc(token.revoked_at),
+        last_used_at=_utc(token.last_used_at),
+        created_at=_utc(token.created_at) or token.created_at,
+    )
 
 
 def _attempt_response_headers(attempt: ScanJobAttempt) -> dict[str, str]:
@@ -282,11 +346,15 @@ async def create_enrollment_token(
     settings: Annotated[Settings, Depends(get_settings)],
     context: Annotated[RequestContext, Depends(get_request_context)],
 ) -> EnrollmentTokenCreated:
-    """Mint a single-use enrollment token for a site (Administrator only)."""
+    """Mint an enrollment token for a site (Administrator only)."""
     await get_accessible_site(session, admin, payload.site_id, permission_key="scouts.manage")
 
     generated = generate_token()
-    expires_at = datetime.now(UTC) + timedelta(minutes=settings.enrollment_token_ttl_minutes)
+    expires_at = expiry_for_ttl(
+        payload.ttl,
+        now=datetime.now(UTC),
+        default_minutes=settings.enrollment_token_ttl_minutes,
+    )
     token = EnrollmentToken(
         organization_id=admin.organization_id,
         site_id=payload.site_id,
@@ -294,8 +362,11 @@ async def create_enrollment_token(
         short_code=generated.short_code,
         probe_name=payload.probe_name,
         description=payload.description,
+        probe_kind=payload.probe_kind,
         created_by=admin.id,
         expires_at=expires_at,
+        # null on the wire means unlimited, which is stored as zero.
+        max_enrollments=payload.max_enrollments or _UNLIMITED_ENROLLMENTS,
     )
     session.add(token)
     await session.flush()
@@ -310,15 +381,25 @@ async def create_enrollment_token(
         source_ip=context.source_ip,
         user_agent=context.user_agent,
         request_id=context.request_id,
-        metadata={"site_id": str(payload.site_id), "short_code": generated.short_code},
+        # A token that never expires or has no enrollment cap is a long-lived
+        # shared secret; record both so the audit trail shows what was authorized.
+        metadata={
+            "site_id": str(payload.site_id),
+            "short_code": generated.short_code,
+            "probe_kind": payload.probe_kind.value,
+            "expires_at": expires_at.isoformat() if expires_at else None,
+            "max_enrollments": payload.max_enrollments,
+        },
     )
     return EnrollmentTokenCreated(
         id=token.id,
         site_id=token.site_id,
         probe_name=token.probe_name,
+        probe_kind=token.probe_kind,
         token=generated.secret,
         short_code=generated.short_code,
         expires_at=expires_at,
+        max_enrollments=token.max_enrollments or None,
     )
 
 
@@ -344,7 +425,11 @@ async def create_enrollment_command(
     await get_accessible_site(session, admin, payload.site_id, permission_key="scouts.manage")
 
     generated = generate_token()
-    expires_at = datetime.now(UTC) + timedelta(minutes=settings.enrollment_token_ttl_minutes)
+    expires_at = expiry_for_ttl(
+        payload.ttl,
+        now=datetime.now(UTC),
+        default_minutes=settings.enrollment_token_ttl_minutes,
+    )
     token = EnrollmentToken(
         organization_id=admin.organization_id,
         site_id=payload.site_id,
@@ -352,8 +437,11 @@ async def create_enrollment_command(
         short_code=generated.short_code,
         probe_name=payload.probe_name,
         description=payload.description,
+        probe_kind=payload.probe_kind,
         created_by=admin.id,
         expires_at=expires_at,
+        # null on the wire means unlimited, which is stored as zero.
+        max_enrollments=payload.max_enrollments or _UNLIMITED_ENROLLMENTS,
     )
     session.add(token)
     await session.flush()
@@ -368,24 +456,148 @@ async def create_enrollment_command(
         source_ip=context.source_ip,
         user_agent=context.user_agent,
         request_id=context.request_id,
-        metadata={"site_id": str(payload.site_id), "short_code": generated.short_code},
+        metadata={
+            "site_id": str(payload.site_id),
+            "short_code": generated.short_code,
+            "probe_kind": payload.probe_kind.value,
+            "expires_at": expires_at.isoformat() if expires_at else None,
+            "max_enrollments": payload.max_enrollments,
+        },
     )
 
     server_url = str(settings.public_base_url or request.base_url).rstrip("/")
+    lifetime = (
+        "This token does not expire; revoke it when the rollout is complete."
+        if expires_at is None
+        else "This token expires."
+    )
+    reuse = (
+        "It may be reused by any number of endpoints."
+        if payload.max_enrollments is None
+        else f"It may be used {payload.max_enrollments} time(s)."
+    )
     return EnrollmentCommandResponse(
         site_id=token.site_id,
         probe_name=token.probe_name,
+        probe_kind=token.probe_kind,
         token=generated.secret,
         short_code=generated.short_code,
         expires_at=expires_at,
+        max_enrollments=token.max_enrollments or None,
         server_url=server_url,
         commands=build_install_commands(settings, server_url, generated.secret, token.probe_name),
         verification=(
-            f"Confirm the short code '{generated.short_code}' matches on the Scout at "
-            "enrollment. Enrolling does NOT authorize any target — approve a scope "
-            "afterwards."
+            f"Confirm the short code '{generated.short_code}' matches on the endpoint at "
+            f"enrollment. {lifetime} {reuse} Enrolling does NOT authorize any target — "
+            "approve a scope afterwards."
         ),
     )
+
+
+@router.get(
+    "/enrollment-tokens",
+    response_model=Page[EnrollmentTokenRead],
+    summary="List enrollment tokens (admin)",
+)
+async def list_enrollment_tokens(
+    admin: Annotated[User, Depends(require_permission("scouts.manage"))],
+    session: Annotated[AsyncSession, Depends(get_session)],
+    site_id: Annotated[uuid.UUID | None, Query(description="Filter by site")] = None,
+    active_only: Annotated[bool, Query(description="Only tokens still redeemable")] = False,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> Page[EnrollmentTokenRead]:
+    """List minted tokens and their state so an operator can revoke one.
+
+    Secrets are unrecoverable by design and are never included; a token is
+    identified for revocation by its id and short code.
+    """
+    now = datetime.now(UTC)
+    filters = [
+        EnrollmentToken.organization_id == admin.organization_id,
+        site_scope_clause(admin, EnrollmentToken.site_id, permission_key="scouts.manage"),
+    ]
+    if site_id is not None:
+        await get_accessible_site(session, admin, site_id, permission_key="scouts.manage")
+        filters.append(EnrollmentToken.site_id == site_id)
+
+    total = await session.scalar(
+        select(func.count()).select_from(EnrollmentToken).where(*filters)
+    )
+    rows = list(
+        (
+            await session.execute(
+                select(EnrollmentToken)
+                .where(*filters)
+                .order_by(EnrollmentToken.created_at.desc())
+                .limit(limit)
+                .offset(offset)
+            )
+        ).scalars()
+    )
+    items = [_serialize_enrollment_token(row, now) for row in rows]
+    if active_only:
+        # Filtered after serialization so "redeemable" is decided by exactly the
+        # same rule the enrollment handler applies, not a re-derived SQL predicate.
+        items = [item for item in items if item.status is EnrollmentTokenStatus.ACTIVE]
+    return Page[EnrollmentTokenRead](
+        items=items, total=total or 0, limit=limit, offset=offset
+    )
+
+
+@router.post(
+    "/enrollment-tokens/{token_id}/revoke",
+    response_model=EnrollmentTokenRead,
+    summary="Revoke an enrollment token (admin)",
+)
+async def revoke_enrollment_token(
+    token_id: uuid.UUID,
+    admin: Annotated[User, Depends(require_permission("scouts.manage"))],
+    _step_up: StepUpIdentity,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    context: Annotated[RequestContext, Depends(get_request_context)],
+) -> EnrollmentTokenRead:
+    """End a token's life immediately, before it expires or is exhausted.
+
+    This is the control that bounds a long-lived or unlimited token: once revoked
+    the secret is inert even though it is still a valid-looking string in whatever
+    installer or script it was pasted into. Already-enrolled probes are unaffected
+    — revoking a token is not revoking the endpoints it produced.
+    """
+    token = await session.scalar(
+        select(EnrollmentToken).where(
+            EnrollmentToken.id == token_id,
+            EnrollmentToken.organization_id == admin.organization_id,
+            site_scope_clause(admin, EnrollmentToken.site_id, permission_key="scouts.manage"),
+        )
+    )
+    if token is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Enrollment token not found"
+        )
+    now = datetime.now(UTC)
+    if token.revoked_at is None:
+        token.revoked_at = now
+        token.revoked_by = admin.id
+        await session.flush()
+        record_audit(
+            session,
+            action="probe.enrollment_token_revoked",
+            actor=admin,
+            organization_id=admin.organization_id,
+            target_type="enrollment_token",
+            target_id=token.id,
+            source_ip=context.source_ip,
+            user_agent=context.user_agent,
+            request_id=context.request_id,
+            metadata={
+                "short_code": token.short_code,
+                "enrollment_count": token.enrollment_count,
+            },
+        )
+    # Idempotent: revoking an already-revoked token returns its state unchanged
+    # rather than erroring, so a retried click is harmless.
+    return _serialize_enrollment_token(token, now)
 
 
 # ---------------------------------------------------------------------------
@@ -423,24 +635,22 @@ async def enroll_probe(
 
     if token is None:
         raise invalid
-    if token.used_at is not None:
-        # Single-use: a reused token is rejected and audited.
+    if not token.is_redeemable(now):
+        # Revoked, expired, or out of enrollments. The reason is audited but not
+        # returned: the response stays a single opaque rejection so a caller
+        # holding a guessed token learns nothing about why it failed.
         record_audit(
             session,
-            action="probe.enroll_rejected_token_reused",
+            action="probe.enroll_rejected_token_unusable",
             actor_type=ActorType.SYSTEM,
             organization_id=token.organization_id,
             target_type="enrollment_token",
             target_id=token.id,
             source_ip=context.source_ip,
             request_id=context.request_id,
+            metadata={"status": token_status(token, now).value},
         )
         await session.commit()
-        raise invalid
-    expires_at = token.expires_at
-    if expires_at.tzinfo is None:
-        expires_at = expires_at.replace(tzinfo=UTC)
-    if expires_at < now:
         raise invalid
     if payload.encryption_public_key_b64 is not None:
         try:
@@ -486,7 +696,7 @@ async def enroll_probe(
         # the enrolling endpoint, so an installer cannot ask to become a
         # network-scoped Scout.
         kind=token.probe_kind,
-        name=token.probe_name,
+        name=_enrolled_probe_name(token, payload.hostname),
         description=token.description,
         status=ProbeStatus.ENROLLED if token.auto_approve else ProbeStatus.PENDING_ENROLLMENT,
         certificate_fingerprint=fingerprint,
@@ -498,8 +708,12 @@ async def enroll_probe(
     )
     session.add(probe)
 
-    token.used_at = now
+    token.used_at = token.used_at or now
+    token.last_used_at = now
     token.used_by_probe_id = probe_id
+    # Incremented under the row lock taken above, so concurrent redemptions of a
+    # capped token cannot both observe the same count and overshoot it.
+    token.enrollment_count += 1
     await session.flush()
 
     # Bind to the site's default network (if any) so ranges added to the site via

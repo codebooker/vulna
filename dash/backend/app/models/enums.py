@@ -110,6 +110,28 @@ class ActorType(StrEnum):
     SERVICE_ACCOUNT = "service_account"
 
 
+class EnrollmentTokenTtl(StrEnum):
+    """How long a minted enrollment token stays redeemable.
+
+    ``UNLIMITED`` produces a token with no expiry at all. That is a deliberate
+    choice for a fleet rollout of unknown duration, and it makes revocation —
+    not the clock — the thing that ends the token's life.
+    """
+
+    FIFTEEN_MINUTES = "15m"
+    EIGHT_HOURS = "8h"
+    UNLIMITED = "unlimited"
+
+
+class EnrollmentTokenStatus(StrEnum):
+    """Derived, display-only state of an enrollment token."""
+
+    ACTIVE = "active"
+    EXPIRED = "expired"
+    EXHAUSTED = "exhausted"
+    REVOKED = "revoked"
+
+
 class ProbeKind(StrEnum):
     """What a probe *is*, which decides what it may ever be authorized to do.
 

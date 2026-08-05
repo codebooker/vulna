@@ -10,8 +10,52 @@ from __future__ import annotations
 import hashlib
 import secrets
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+
+from app.models.enrollment_token import EnrollmentToken
+from app.models.enums import EnrollmentTokenStatus, EnrollmentTokenTtl
 
 _TOKEN_PREFIX = "vscout"  # noqa: S105  (identifying prefix, not a secret)
+
+_TTL_DURATIONS: dict[EnrollmentTokenTtl, timedelta | None] = {
+    EnrollmentTokenTtl.FIFTEEN_MINUTES: timedelta(minutes=15),
+    EnrollmentTokenTtl.EIGHT_HOURS: timedelta(hours=8),
+    # No duration at all: the token never ages out and must be revoked instead.
+    EnrollmentTokenTtl.UNLIMITED: None,
+}
+
+
+def expiry_for_ttl(
+    ttl: EnrollmentTokenTtl | None, *, now: datetime, default_minutes: int
+) -> datetime | None:
+    """Resolve a requested TTL to an absolute expiry, or ``None`` for no expiry.
+
+    Omitting the TTL keeps the deployment's configured default so existing
+    callers, including the single-host installer, are unaffected.
+    """
+    if ttl is None:
+        return now + timedelta(minutes=default_minutes)
+    duration = _TTL_DURATIONS[ttl]
+    return None if duration is None else now + duration
+
+
+def token_status(token: EnrollmentToken, now: datetime) -> EnrollmentTokenStatus:
+    """Classify a token for display.
+
+    Revocation is reported ahead of expiry and exhaustion: when an administrator
+    has ended a token deliberately, that is the fact worth surfacing.
+    """
+    if token.revoked_at is not None:
+        return EnrollmentTokenStatus.REVOKED
+    if token.expires_at is not None and _as_utc(token.expires_at) < now:
+        return EnrollmentTokenStatus.EXPIRED
+    if token.max_enrollments and token.enrollment_count >= token.max_enrollments:
+        return EnrollmentTokenStatus.EXHAUSTED
+    return EnrollmentTokenStatus.ACTIVE
+
+
+def _as_utc(value: datetime) -> datetime:
+    return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
 
 
 @dataclass(frozen=True)

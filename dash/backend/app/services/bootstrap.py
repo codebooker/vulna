@@ -208,6 +208,9 @@ async def ensure_local_scout_enrollment(session: AsyncSession, settings: Setting
         description="Co-located local Scout (single-host deployment).",
         auto_approve=True,
         expires_at=now + timedelta(minutes=settings.local_scout_token_ttl_minutes),
+        # There is exactly one co-located local Scout; state the single use
+        # explicitly rather than relying on the column's server default.
+        max_enrollments=1,
     )
     session.add(token)
     await session.flush()

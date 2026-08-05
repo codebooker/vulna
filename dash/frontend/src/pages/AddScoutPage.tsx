@@ -71,9 +71,8 @@ export function AddScoutPage() {
   return (
     <div aria-label="Add a remote VulnaScout">
       <p className="mb-3 text-[13px] leading-relaxed text-muted">
-        Generate a one-time install command for another host. It expires, works once, and needs no
-        inbound port on the remote site. Enrolling never authorizes a target — approve a scope
-        afterward.
+        Generate an install command for another host. It needs no inbound port on the remote site.
+        Enrolling never authorizes a target — approve a scope afterward.
       </p>
       {error && <InlineError message={error} className="mb-3" />}
 
@@ -109,7 +108,8 @@ export function AddScoutPage() {
               <Copy size={12} aria-hidden /> {copied ? 'Copied' : 'Copy command'}
             </Button>
             <span className="text-xs text-muted">
-              Verify code <Code>{cmd.short_code}</Code> · expires {formatWhenFull(cmd.expires_at)}
+              Verify code <Code>{cmd.short_code}</Code> ·{' '}
+              {cmd.expires_at ? `expires ${formatWhenFull(cmd.expires_at)}` : 'never expires'}
             </span>
           </div>
           <p className="mt-2.5 text-xs text-warn">
