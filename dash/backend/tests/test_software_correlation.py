@@ -1,0 +1,344 @@
+"""Inventory-based CVE correlation: installed package/version -> findings."""
+
+from __future__ import annotations
+
+import uuid
+from datetime import UTC, datetime
+
+from app.intelligence.software_cpe import (
+    candidate_products,
+    normalize_display_name,
+    publisher_vendors,
+    synthesize_cpe,
+)
+from app.models.asset import Asset
+from app.models.cve import CveProductIndex, CveRecord
+from app.models.enums import AssetType, Severity, SoftwareInventorySource
+from app.models.organization import Organization
+from app.models.site import Site
+from app.models.software import SoftwareInventoryItem
+from app.services.software_correlation import (
+    correlate_asset_software,
+    correlate_software_items,
+    resolve_product,
+)
+from sqlalchemy.ext.asyncio import AsyncSession
+
+# A CVE affecting google chrome 120.0.0.0 <= v < 120.0.6099.200, shaped like NVD's.
+CHROME_RANGE = {
+    "vulnerable": True,
+    "criteria": "cpe:2.3:a:google:chrome:*:*:*:*:*:*:*:*",
+    "versionStartIncluding": "120.0.0.0",
+    "versionEndExcluding": "120.0.6099.200",
+}
+
+
+async def _add_cve(
+    session: AsyncSession,
+    cve_id: str,
+    cpe_matches: list[dict[str, object]],
+    products: list[str],
+    *,
+    base_score: float | None = 8.8,
+) -> None:
+    session.add(
+        CveRecord(
+            cve_id=cve_id,
+            cpe_matches_json=cpe_matches,
+            cvss_v3_json={"baseScore": base_score} if base_score is not None else None,
+            description=f"desc for {cve_id}",
+        )
+    )
+    for product in products:
+        session.add(CveProductIndex(product=product, cve_id=cve_id))
+    await session.flush()
+
+
+async def _asset(session: AsyncSession, organization: Organization) -> Asset:
+    site = Site(
+        organization_id=organization.id,
+        name="Endpoint Lab",
+        code=f"EP-{uuid.uuid4().hex[:6]}",
+        timezone="UTC",
+    )
+    session.add(site)
+    await session.flush()
+    asset = Asset(
+        organization_id=organization.id,
+        site_id=site.id,
+        canonical_name="laptop-4471",
+        asset_type=AssetType.WORKSTATION,
+    )
+    session.add(asset)
+    await session.flush()
+    return asset
+
+
+def _item(
+    asset: Asset,
+    *,
+    name: str,
+    version: str,
+    publisher: str | None = None,
+    architecture: str = "x64",
+    package_key: str | None = None,
+) -> SoftwareInventoryItem:
+    now = datetime.now(UTC)
+    return SoftwareInventoryItem(
+        organization_id=asset.organization_id,
+        site_id=asset.site_id,
+        asset_id=asset.id,
+        source=SoftwareInventorySource.WINRM,
+        name=name,
+        package_key=package_key or name.casefold(),
+        version=version,
+        architecture=architecture,
+        publisher=publisher,
+        first_seen_at=now,
+        last_seen_at=now,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Display-name normalization (pure)
+# ---------------------------------------------------------------------------
+
+
+def test_normalize_strips_architecture_locale_and_trailing_version() -> None:
+    assert normalize_display_name("Mozilla Firefox 121.0 (x64 en-US)") == "mozilla firefox"
+    assert normalize_display_name("7-Zip 23.01 (x64)") == "7-zip"
+    assert normalize_display_name("Notepad++ (64-bit x64)") == "notepad++"
+    assert normalize_display_name("Google Chrome") == "google chrome"
+
+
+def test_normalize_keeps_interior_digit_runs_that_carry_identity() -> None:
+    # "2015-2022" is part of the product identity, not a trailing version.
+    assert (
+        normalize_display_name("Microsoft Visual C++ 2015-2022 Redistributable")
+        == "microsoft visual c++ 2015-2022 redistributable"
+    )
+
+
+def test_publisher_vendors_drops_corporate_suffixes() -> None:
+    assert publisher_vendors("Google LLC") == ["google"]
+    assert publisher_vendors("Mozilla Corporation") == ["mozilla"]
+    # A multi-word vendor yields the joined form first, then its leading token.
+    assert publisher_vendors("Igor Pavlov") == ["igor_pavlov", "igor"]
+    # Nothing but a corporate suffix carries no identity at all.
+    assert publisher_vendors("Inc.") == []
+    assert publisher_vendors(None) == []
+
+
+def test_candidate_products_prefers_specific_then_vendor_stripped() -> None:
+    # The vendor-stripped candidate is only offered when the publisher confirms
+    # the leading token is in fact the vendor.
+    assert candidate_products("Google Chrome", "Google LLC") == ["google_chrome", "chrome"]
+    assert candidate_products("Google Chrome", None) == ["google_chrome"]
+
+
+def test_candidate_products_rejects_generic_bare_tokens() -> None:
+    # "Microsoft Office" would strip to the generic "office", which exists in the
+    # CPE dictionary and would otherwise attach unrelated CVEs.
+    assert "office" not in candidate_products("Microsoft Office", "Microsoft Corporation")
+
+
+def test_candidate_products_uses_verified_alias_for_edge() -> None:
+    # Chromium Edge is indexed as edge_chromium; the name cannot yield that.
+    assert candidate_products("Microsoft Edge", "Microsoft Corporation")[0] == "edge_chromium"
+
+
+def test_synthesize_cpe_shape() -> None:
+    assert (
+        synthesize_cpe("google", "chrome", "120.0.6099.109")
+        == "cpe:2.3:a:google:chrome:120.0.6099.109:*:*:*:*:*:*:*"
+    )
+    assert synthesize_cpe("google", "chrome") == "cpe:2.3:a:google:chrome:*:*:*:*:*:*:*:*"
+
+
+# ---------------------------------------------------------------------------
+# Product resolution against the synced CPE vocabulary
+# ---------------------------------------------------------------------------
+
+
+async def test_resolve_product_requires_the_product_to_exist_in_the_index(
+    db_session: AsyncSession,
+) -> None:
+    # Nothing seeded: a plausible name must still resolve to nothing.
+    assert await resolve_product(db_session, name="Google Chrome", publisher="Google LLC") is None
+
+    await _add_cve(db_session, "CVE-2024-0001", [CHROME_RANGE], ["chrome"])
+    resolved = await resolve_product(db_session, name="Google Chrome", publisher="Google LLC")
+    assert resolved is not None
+    assert resolved.product == "chrome"
+    assert resolved.vendor == "google"
+
+
+async def test_resolve_product_without_publisher_has_no_vendor_to_enforce(
+    db_session: AsyncSession,
+) -> None:
+    await _add_cve(db_session, "CVE-2024-0002", [CHROME_RANGE], ["google_chrome"])
+    resolved = await resolve_product(db_session, name="Google Chrome", publisher=None)
+    assert resolved is not None
+    assert resolved.product == "google_chrome"
+    assert resolved.vendor is None
+
+
+# ---------------------------------------------------------------------------
+# Correlation
+# ---------------------------------------------------------------------------
+
+
+async def test_correlate_emits_finding_for_installed_version_in_range(
+    db_session: AsyncSession, organization: Organization
+) -> None:
+    asset = await _asset(db_session, organization)
+    await _add_cve(db_session, "CVE-2024-0100", [CHROME_RANGE], ["chrome"], base_score=9.6)
+    item = _item(asset, name="Google Chrome", version="120.0.6099.109", publisher="Google LLC")
+
+    summary = await correlate_software_items(db_session, items=[item])
+
+    assert summary.items_seen == 1
+    assert summary.items_resolved == 1
+    assert summary.items_unresolved == 0
+    assert len(summary.findings) == 1
+    finding = summary.findings[0]
+    assert finding.cve_ids == ["CVE-2024-0100"]
+    assert finding.severity is Severity.CRITICAL
+    assert finding.confidence == 90  # high: vendor+product CPE confirmed the match
+    # Asset-scoped, not service-scoped: no reachable endpoint is implied.
+    assert finding.target_ip is None
+    assert finding.port is None
+    assert finding.evidence["matched_product"] == "chrome"
+    assert finding.evidence["installed_version"] == "120.0.6099.109"
+
+
+async def test_correlate_skips_installed_version_outside_range(
+    db_session: AsyncSession, organization: Organization
+) -> None:
+    asset = await _asset(db_session, organization)
+    await _add_cve(db_session, "CVE-2024-0101", [CHROME_RANGE], ["chrome"])
+    item = _item(asset, name="Google Chrome", version="121.0.6167.85", publisher="Google LLC")
+
+    summary = await correlate_software_items(db_session, items=[item])
+
+    assert summary.items_resolved == 1
+    assert summary.findings == []
+
+
+async def test_correlate_rejects_same_product_from_another_vendor(
+    db_session: AsyncSession, organization: Organization
+) -> None:
+    asset = await _asset(db_session, organization)
+    # A different vendor's product that happens to share the CPE product name.
+    await _add_cve(
+        db_session,
+        "CVE-2024-0102",
+        [
+            {
+                "vulnerable": True,
+                "criteria": "cpe:2.3:a:someoneelse:chrome:*:*:*:*:*:*:*:*",
+                "versionStartIncluding": "1.0",
+                "versionEndExcluding": "999.0",
+            }
+        ],
+        ["chrome"],
+    )
+    item = _item(asset, name="Google Chrome", version="120.0.6099.109", publisher="Google LLC")
+
+    summary = await correlate_software_items(db_session, items=[item])
+
+    assert summary.items_resolved == 1
+    assert summary.findings == []  # vendor mismatch is rejected, not reported
+
+
+async def test_correlate_reports_unresolved_packages_as_missing_coverage(
+    db_session: AsyncSession, organization: Organization
+) -> None:
+    asset = await _asset(db_session, organization)
+    item = _item(asset, name="Contoso Timesheet Helper", version="4.2", publisher="Contoso Ltd")
+
+    summary = await correlate_software_items(db_session, items=[item])
+
+    assert summary.items_resolved == 0
+    assert summary.items_unresolved == 1
+    assert summary.unresolved_names == ["Contoso Timesheet Helper"]
+    assert summary.findings == []
+
+
+async def test_correlate_does_not_emit_low_confidence_product_only_matches(
+    db_session: AsyncSession, organization: Organization
+) -> None:
+    asset = await _asset(db_session, organization)
+    # No version constraint at all: product-only, which is low confidence.
+    await _add_cve(
+        db_session,
+        "CVE-2024-0103",
+        [{"vulnerable": True, "criteria": "cpe:2.3:a:google:chrome:*:*:*:*:*:*:*:*"}],
+        ["chrome"],
+    )
+    item = _item(asset, name="Google Chrome", version="120.0.6099.109", publisher="Google LLC")
+
+    summary = await correlate_software_items(db_session, items=[item])
+
+    assert summary.findings == []
+
+
+async def test_weakness_key_separates_architectures_of_one_package(
+    db_session: AsyncSession, organization: Organization
+) -> None:
+    asset = await _asset(db_session, organization)
+    await _add_cve(db_session, "CVE-2024-0104", [CHROME_RANGE], ["chrome"])
+    items = [
+        _item(
+            asset,
+            name="Google Chrome",
+            version="120.0.6099.109",
+            publisher="Google LLC",
+            architecture="x64",
+        ),
+        _item(
+            asset,
+            name="Google Chrome",
+            version="120.0.6099.109",
+            publisher="Google LLC",
+            architecture="x86",
+        ),
+    ]
+
+    summary = await correlate_software_items(db_session, items=items)
+
+    assert len(summary.findings) == 2
+    keys = {f.weakness_key for f in summary.findings}
+    assert len(keys) == 2  # one finding per architecture, neither deduped away
+
+
+async def test_correlate_asset_software_excludes_removed_packages(
+    db_session: AsyncSession, organization: Organization
+) -> None:
+    asset = await _asset(db_session, organization)
+    await _add_cve(db_session, "CVE-2024-0105", [CHROME_RANGE], ["chrome"])
+    present = _item(
+        asset,
+        name="Google Chrome",
+        version="120.0.6099.109",
+        publisher="Google LLC",
+        package_key="google chrome",
+    )
+    gone = _item(
+        asset,
+        name="Google Chrome",
+        version="120.0.6099.109",
+        publisher="Google LLC",
+        architecture="x86",
+        package_key="google chrome x86",
+    )
+    gone.removed_at = datetime.now(UTC)
+    db_session.add_all([present, gone])
+    await db_session.flush()
+
+    summary = await correlate_asset_software(
+        db_session, organization_id=organization.id, asset_id=asset.id
+    )
+
+    assert summary.items_seen == 1
+    assert len(summary.findings) == 1

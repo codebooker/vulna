@@ -26,13 +26,13 @@ from app.services.nmap_parser import ParsedHost, ParsedService
 
 # How confident the correlation is that the CVE applies, as the numeric score the
 # Finding model stores. Only medium/high are emitted (see module docstring).
-_CONFIDENCE_SCORE: dict[MatchConfidence, int] = {
+CONFIDENCE_SCORE: dict[MatchConfidence, int] = {
     MatchConfidence.HIGH: 90,
     MatchConfidence.MEDIUM: 60,
     MatchConfidence.LOW: 30,
 }
 
-_EMITTED = (MatchConfidence.MEDIUM, MatchConfidence.HIGH)
+EMITTED_CONFIDENCES = (MatchConfidence.MEDIUM, MatchConfidence.HIGH)
 
 
 async def lookup_cves_by_product(session: AsyncSession, product: str) -> list[CveRecord]:
@@ -54,7 +54,7 @@ async def lookup_cves_by_product(session: AsyncSession, product: str) -> list[Cv
     return list(records)
 
 
-def _severity_from_score(score: float | None) -> Severity:
+def severity_from_score(score: float | None) -> Severity:
     if score is None:
         return Severity.INFO
     if score >= 9.0:
@@ -68,7 +68,7 @@ def _severity_from_score(score: float | None) -> Severity:
     return Severity.INFO
 
 
-def _best_cvss(cve: CveRecord) -> tuple[float | None, str | None]:
+def best_cvss(cve: CveRecord) -> tuple[float | None, str | None]:
     """The base score and vector from the most authoritative CVSS metric present
     (CVSS v3 preferred, then v4, then v2)."""
     for cvss in (cve.cvss_v3_json, cve.cvss_v4_json, cve.cvss_v2_json):
@@ -81,7 +81,7 @@ def _best_cvss(cve: CveRecord) -> tuple[float | None, str | None]:
 def _finding_from_cve(
     cve: CveRecord, host: ParsedHost, svc: ParsedService, confidence: MatchConfidence
 ) -> ParsedFinding:
-    score, vector = _best_cvss(cve)
+    score, vector = best_cvss(cve)
     version = svc.version or ""
     product = svc.product or ""
     title = f"{cve.cve_id} affects {product} {version}".strip()
@@ -95,7 +95,7 @@ def _finding_from_cve(
         weakness_key=cve.cve_id,
         finding_type=FindingType.VULNERABILITY,
         title=title,
-        severity=_severity_from_score(score),
+        severity=severity_from_score(score),
         target_ip=host.ip,
         port=svc.port,
         transport=svc.transport,
@@ -106,7 +106,7 @@ def _finding_from_cve(
         cwe_ids=list(cve.cwe_ids_json),
         references=list(cve.references_json),
         remediation=remediation,
-        confidence=_CONFIDENCE_SCORE[confidence],
+        confidence=CONFIDENCE_SCORE[confidence],
         evidence={
             "matched_product": product,
             "matched_version": version,
@@ -146,6 +146,6 @@ async def correlate_hosts(
                     version=svc.version,
                     service_cpe=svc.cpe,
                 )
-                if confidence in _EMITTED:
+                if confidence in EMITTED_CONFIDENCES:
                     findings.append(_finding_from_cve(cve, host, svc, confidence))
     return findings
