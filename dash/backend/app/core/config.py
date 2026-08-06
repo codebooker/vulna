@@ -197,6 +197,14 @@ class Settings(BaseSettings):
     client_cert_validity_days: int = 90
     # One-time enrollment tokens expire after this many minutes.
     enrollment_token_ttl_minutes: int = 15
+    # How long an interactive enrolment request stays approvable. Long enough for
+    # someone to walk to another desk and ask, short enough that a request nobody
+    # recognizes is gone before it becomes a stale "probably fine" entry.
+    enrollment_request_ttl_minutes: int = 60
+    # Ceiling on pending requests per site. The submission endpoint is
+    # unauthenticated, so this is what stops the approval queue from being filled
+    # with plausible-looking noise until an administrator stops reading it.
+    enrollment_request_max_pending_per_site: int = 50
     # A probe is considered offline if it has not sent a heartbeat within this
     # many seconds.
     probe_offline_after_seconds: int = 180

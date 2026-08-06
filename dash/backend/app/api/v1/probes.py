@@ -36,11 +36,13 @@ from app.auth.site_scope import get_accessible_site, site_scope_clause
 from app.core.config import Settings, get_settings
 from app.db.session import get_session
 from app.models.credential import CredentialTest, CredentialUsageAudit
+from app.models.enrollment_request import EnrollmentRequest
 from app.models.enrollment_token import EnrollmentToken
 from app.models.enums import (
     ActorType,
     CredentialTestStatus,
     CredentialUsageStatus,
+    EnrollmentRequestStatus,
     EnrollmentTokenStatus,
     JobMode,
     JobStatus,
@@ -53,11 +55,16 @@ from app.models.probe import Probe
 from app.models.probe_result_upload import ProbeResultUpload
 from app.models.scan_job import ScanJob
 from app.models.scan_job_attempt import ScanJobAttempt
+from app.models.site import Site
 from app.models.user import User
 from app.schemas.common import Page
 from app.schemas.enrollment import (
     EnrollmentCommandRequest,
     EnrollmentCommandResponse,
+    EnrollmentRequestCreate,
+    EnrollmentRequestCreated,
+    EnrollmentRequestPoll,
+    EnrollmentRequestRead,
     EnrollmentTokenCreate,
     EnrollmentTokenCreated,
     EnrollmentTokenRead,
@@ -76,9 +83,9 @@ from app.schemas.probe import (
     ProbeUpdate,
     serialize_probe,
 )
+from app.services import enrollment_requests, reaper, workflow_dispatch
 from app.services import networks as networks_service
 from app.services import pentest as pentest_service
-from app.services import reaper, workflow_dispatch
 from app.services.audit import record_audit
 from app.services.ca import CertificateAuthorityError, certificate_fingerprint, get_ca
 from app.services.enrollment import (
@@ -616,6 +623,348 @@ async def revoke_enrollment_token(
     # Idempotent: revoking an already-revoked token returns its state unchanged
     # rather than erroring, so a retried click is harmless.
     return _serialize_enrollment_token(token, now)
+
+
+# ---------------------------------------------------------------------------
+# Interactive enrolment: a machine asks, an administrator decides
+# ---------------------------------------------------------------------------
+
+
+@router.post(
+    "/enrollment-requests",
+    response_model=EnrollmentRequestCreated,
+    status_code=status.HTTP_201_CREATED,
+    summary="Ask to enrol this machine (no token; requires approval)",
+)
+async def create_enrollment_request(
+    payload: EnrollmentRequestCreate,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    context: Annotated[RequestContext, Depends(get_request_context)],
+) -> EnrollmentRequestCreated:
+    """Record a machine's request to enrol, for an administrator to decide.
+
+    Unauthenticated by necessity — the whole point is that nobody is present to
+    supply a token — and safe because nothing is issued here. The request holds
+    only the machine's own certificate-signing request; no certificate, key, or
+    policy exists until somebody approves it.
+    """
+    site = await session.scalar(
+        select(Site).where(func.lower(Site.code) == payload.site_code.strip().lower())
+    )
+    # A wrong site code and a site with open enrolment disabled are answered
+    # identically, so an unauthenticated caller cannot enumerate which sites exist
+    # or which are currently accepting requests.
+    unavailable = HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="This site is not accepting enrolment requests",
+    )
+    if site is None:
+        raise unavailable
+    try:
+        request = await enrollment_requests.create_request(
+            session,
+            site=site,
+            csr_pem=payload.csr_pem,
+            hostname=payload.hostname,
+            source_ip=context.source_ip,
+            ttl_minutes=settings.enrollment_request_ttl_minutes,
+            max_pending_per_site=settings.enrollment_request_max_pending_per_site,
+        )
+    except enrollment_requests.EnrollmentRequestError as exc:
+        if "does not accept" in str(exc):
+            raise unavailable from exc
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
+        ) from exc
+
+    record_audit(
+        session,
+        action="probe.enrollment_requested",
+        actor_type=ActorType.SYSTEM,
+        organization_id=site.organization_id,
+        target_type="enrollment_request",
+        target_id=request.id,
+        source_ip=context.source_ip,
+        request_id=context.request_id,
+        metadata={
+            "site_id": str(site.id),
+            "hostname": request.hostname,
+            "verification_code": request.verification_code,
+        },
+    )
+    return EnrollmentRequestCreated(
+        request_id=request.id,
+        verification_code=request.verification_code,
+        status=EnrollmentRequestStatus.PENDING,
+        expires_at=request.expires_at,
+    )
+
+
+@router.get(
+    "/enrollment-requests/{request_id}/status",
+    response_model=EnrollmentRequestPoll,
+    summary="Poll an enrolment request, collecting its certificate once approved",
+)
+async def poll_enrollment_request(
+    request_id: uuid.UUID,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> EnrollmentRequestPoll:
+    """Report a request's state, and hand over the issued material once approved.
+
+    Unauthenticated, and safe for the same reason the identifier is: the response
+    carries a certificate for a key only the requesting machine holds the private
+    half of. Knowing the identifier is not enough to use what it returns.
+    """
+    request = await session.get(EnrollmentRequest, request_id)
+    if request is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Enrolment request not found"
+        )
+    now = datetime.now(UTC)
+    effective = enrollment_requests.request_status(request, now)
+    if effective is not EnrollmentRequestStatus.APPROVED or request.probe_id is None:
+        return EnrollmentRequestPoll(status=effective)
+
+    probe = await session.get(Probe, request.probe_id)
+    if probe is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail="The approved endpoint no longer exists"
+        )
+    ca = get_ca(settings)
+    return EnrollmentRequestPoll(
+        status=EnrollmentRequestStatus.APPROVED,
+        enrollment=EnrollResponse(
+            probe_id=probe.id,
+            site_id=probe.site_id,
+            certificate_pem=request.certificate_pem or "",
+            ca_certificate_pem=ca.cert_pem.decode("utf-8"),
+            certificate_fingerprint=probe.certificate_fingerprint,
+            certificate_expires_at=probe.certificate_expires_at or now,
+            signing_public_key_b64=get_signer().public_key_raw_b64,
+        ),
+    )
+
+
+@router.get(
+    "/enrollment-requests",
+    response_model=Page[EnrollmentRequestRead],
+    summary="List enrolment requests awaiting a decision (admin)",
+)
+async def list_enrollment_requests(
+    admin: Annotated[User, Depends(require_permission("scouts.manage"))],
+    session: Annotated[AsyncSession, Depends(get_session)],
+    site_id: Annotated[uuid.UUID | None, Query(description="Filter by site")] = None,
+    pending_only: Annotated[bool, Query()] = True,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> Page[EnrollmentRequestRead]:
+    """List requests for an administrator to match against a machine's screen."""
+    now = datetime.now(UTC)
+    filters = [
+        EnrollmentRequest.organization_id == admin.organization_id,
+        site_scope_clause(admin, EnrollmentRequest.site_id, permission_key="scouts.manage"),
+    ]
+    if site_id is not None:
+        await get_accessible_site(session, admin, site_id, permission_key="scouts.manage")
+        filters.append(EnrollmentRequest.site_id == site_id)
+    if pending_only:
+        # Expressed in the query rather than applied to the page, so the total is
+        # the number of requests actually awaiting a decision and paging past the
+        # first page does not silently thin out.
+        filters.append(EnrollmentRequest.status == EnrollmentRequestStatus.PENDING)
+        filters.append(EnrollmentRequest.expires_at > now)
+
+    total = await session.scalar(
+        select(func.count()).select_from(EnrollmentRequest).where(*filters)
+    )
+    rows = list(
+        (
+            await session.execute(
+                select(EnrollmentRequest)
+                .where(*filters)
+                .order_by(EnrollmentRequest.created_at.desc())
+                .limit(limit)
+                .offset(offset)
+            )
+        ).scalars()
+    )
+    return Page[EnrollmentRequestRead](
+        items=[_serialize_enrollment_request(row, now) for row in rows],
+        total=total or 0,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.post(
+    "/enrollment-requests/{request_id}/approve",
+    response_model=EnrollmentRequestRead,
+    summary="Approve an enrolment request and issue its certificate (admin)",
+)
+async def approve_enrollment_request(
+    request_id: uuid.UUID,
+    admin: Annotated[User, Depends(require_permission("scouts.manage"))],
+    _step_up: StepUpIdentity,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    context: Annotated[RequestContext, Depends(get_request_context)],
+) -> EnrollmentRequestRead:
+    """Certify the key in this request and create its endpoint.
+
+    Approving is the moment the verification code matters: it identifies the key
+    about to be certified, so an administrator who has matched it against the
+    machine in front of them knows what they are admitting. A hostname cannot
+    carry that assurance, which is why it is shown but never relied on.
+    """
+    request = await _owned_enrollment_request(session, request_id, admin)
+    now = datetime.now(UTC)
+    try:
+        enrollment_requests.require_decidable(request, now)
+    except enrollment_requests.EnrollmentRequestError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+
+    probe_id = uuid.uuid4()
+    ca = get_ca(settings)
+    try:
+        cert = ca.sign_csr(
+            request.csr_pem.encode("utf-8"),
+            common_name=str(probe_id),
+            validity_days=settings.client_cert_validity_days,
+        )
+    except CertificateAuthorityError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
+        ) from exc
+
+    probe = Probe(
+        id=probe_id,
+        organization_id=request.organization_id,
+        site_id=request.site_id,
+        kind=request.probe_kind,
+        name=_enrolled_probe_name_from_hostname(request.hostname),
+        # Approving the request is the approval. Requiring a second one would ask
+        # an administrator to make the same decision twice.
+        status=ProbeStatus.ENROLLED,
+        certificate_fingerprint=certificate_fingerprint(cert),
+        certificate_serial=format(cert.serial_number, "x"),
+        certificate_expires_at=cert.not_valid_after_utc,
+        enrolled_at=now,
+        approved_at=now,
+    )
+    session.add(probe)
+    await session.flush()
+    await networks_service.bind_probe_to_default_network(session, probe)
+
+    request.status = EnrollmentRequestStatus.APPROVED
+    request.decided_at = now
+    request.decided_by = admin.id
+    request.probe_id = probe_id
+    # The requester collects this by polling; its CSR has served its purpose.
+    request.certificate_pem = cert.public_bytes(serialization.Encoding.PEM).decode("utf-8")
+    request.csr_pem = ""
+    await session.flush()
+
+    record_audit(
+        session,
+        action="probe.enrollment_request_approved",
+        actor=admin,
+        organization_id=admin.organization_id,
+        target_type="enrollment_request",
+        target_id=request.id,
+        source_ip=context.source_ip,
+        user_agent=context.user_agent,
+        request_id=context.request_id,
+        metadata={
+            "probe_id": str(probe_id),
+            "verification_code": request.verification_code,
+            "hostname": request.hostname,
+        },
+    )
+    return _serialize_enrollment_request(request, now)
+
+
+@router.post(
+    "/enrollment-requests/{request_id}/deny",
+    response_model=EnrollmentRequestRead,
+    summary="Deny an enrolment request (admin)",
+)
+async def deny_enrollment_request(
+    request_id: uuid.UUID,
+    admin: Annotated[User, Depends(require_permission("scouts.manage"))],
+    session: Annotated[AsyncSession, Depends(get_session)],
+    context: Annotated[RequestContext, Depends(get_request_context)],
+) -> EnrollmentRequestRead:
+    """Refuse a request and discard its key material."""
+    request = await _owned_enrollment_request(session, request_id, admin)
+    now = datetime.now(UTC)
+    try:
+        enrollment_requests.require_decidable(request, now)
+    except enrollment_requests.EnrollmentRequestError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+
+    enrollment_requests.mark_denied(request, decided_by=admin.id, now=now)
+    await session.flush()
+    record_audit(
+        session,
+        action="probe.enrollment_request_denied",
+        actor=admin,
+        organization_id=admin.organization_id,
+        target_type="enrollment_request",
+        target_id=request.id,
+        source_ip=context.source_ip,
+        user_agent=context.user_agent,
+        request_id=context.request_id,
+        metadata={"verification_code": request.verification_code},
+    )
+    return _serialize_enrollment_request(request, now)
+
+
+async def _owned_enrollment_request(
+    session: AsyncSession, request_id: uuid.UUID, admin: User
+) -> EnrollmentRequest:
+    request = await session.scalar(
+        select(EnrollmentRequest).where(
+            EnrollmentRequest.id == request_id,
+            EnrollmentRequest.organization_id == admin.organization_id,
+            site_scope_clause(admin, EnrollmentRequest.site_id, permission_key="scouts.manage"),
+        )
+    )
+    if request is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Enrolment request not found"
+        )
+    return request
+
+
+def _serialize_enrollment_request(
+    request: EnrollmentRequest, now: datetime
+) -> EnrollmentRequestRead:
+    return EnrollmentRequestRead(
+        id=request.id,
+        site_id=request.site_id,
+        status=enrollment_requests.request_status(request, now),
+        probe_kind=request.probe_kind,
+        verification_code=request.verification_code,
+        public_key_fingerprint=request.public_key_fingerprint,
+        hostname=request.hostname,
+        source_ip=request.source_ip,
+        expires_at=_utc(request.expires_at) or request.expires_at,
+        created_at=_utc(request.created_at) or request.created_at,
+        decided_at=_utc(request.decided_at),
+        probe_id=request.probe_id,
+    )
+
+
+def _enrolled_probe_name_from_hostname(hostname: str | None) -> str:
+    """Name the endpoint from its reported hostname, or a discriminator.
+
+    Display metadata only. The endpoint's identity is the certified key; this is
+    what an operator reads in a list.
+    """
+    cleaned = _UNSAFE_HOSTNAME_CHARS.sub("-", (hostname or "").strip()).strip("-._")[:255]
+    return cleaned or f"agent-{secrets.token_hex(4)}"
 
 
 # ---------------------------------------------------------------------------

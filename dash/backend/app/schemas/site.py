@@ -24,6 +24,7 @@ class SiteRead(BaseModel):
     technical_owner: str | None
     owner_user_id: uuid.UUID | None
     tags: list[str]
+    allow_open_enrollment: bool
     created_at: datetime
     updated_at: datetime
 
@@ -54,3 +55,11 @@ class SiteUpdate(BaseModel):
     technical_owner: str | None = Field(default=None, max_length=255)
     owner_user_id: uuid.UUID | None = None
     tags: list[str] | None = None
+    allow_open_enrollment: bool | None = Field(
+        default=None,
+        description=(
+            "Accept enrolment requests from machines with no token, each pending "
+            "an administrator's approval. A site is never created with this on: "
+            "opening an unauthenticated queue is always a deliberate act."
+        ),
+    )

@@ -110,6 +110,19 @@ class ActorType(StrEnum):
     SERVICE_ACCOUNT = "service_account"
 
 
+class EnrollmentRequestStatus(StrEnum):
+    """Lifecycle of an interactive enrolment request.
+
+    A request is inert until decided: nothing is issued while it is pending, and a
+    denied or expired one never becomes an endpoint.
+    """
+
+    PENDING = "pending"
+    APPROVED = "approved"
+    DENIED = "denied"
+    EXPIRED = "expired"
+
+
 class EnrollmentTokenTtl(StrEnum):
     """How long a minted enrollment token stays redeemable.
 

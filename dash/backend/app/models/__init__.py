@@ -31,6 +31,7 @@ from app.models.credential import (
     CredentialUsageAudit,
 )
 from app.models.cve import CveRecord, ThreatIntelEnrichment
+from app.models.enrollment_request import EnrollmentRequest
 from app.models.enrollment_token import EnrollmentToken
 from app.models.enums import (
     AccountStatus,
@@ -244,6 +245,7 @@ __all__ = [
     "EolOverride",
     "EolStatus",
     "DepartmentOwner",
+    "EnrollmentRequest",
     "EnrollmentToken",
     "ExternalIdentityLink",
     "FeedHealth",

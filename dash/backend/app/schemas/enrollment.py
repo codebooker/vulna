@@ -7,7 +7,12 @@ from datetime import datetime
 
 from pydantic import BaseModel, Field
 
-from app.models.enums import EnrollmentTokenStatus, EnrollmentTokenTtl, ProbeKind
+from app.models.enums import (
+    EnrollmentRequestStatus,
+    EnrollmentTokenStatus,
+    EnrollmentTokenTtl,
+    ProbeKind,
+)
 
 _TTL_FIELD = Field(
     default=None,
@@ -102,6 +107,64 @@ class EnrollmentCommandResponse(BaseModel):
     server_url: str
     commands: dict[str, str]
     verification: str
+
+
+class EnrollmentRequestCreate(BaseModel):
+    """A machine asking to enrol, with no token to present."""
+
+    site_code: str = Field(
+        min_length=1,
+        max_length=64,
+        description="The site this machine belongs to, as shown in VulnaDash",
+    )
+    csr_pem: str = Field(description="PEM-encoded PKCS#10 certificate-signing request")
+    hostname: str | None = Field(
+        default=None,
+        max_length=255,
+        description="Self-reported, shown to help an administrator recognize the machine",
+    )
+
+
+class EnrollmentRequestCreated(BaseModel):
+    """What the machine shows its user while it waits."""
+
+    request_id: uuid.UUID
+    verification_code: str = Field(
+        description="Read this aloud when asking an administrator to approve the machine"
+    )
+    status: EnrollmentRequestStatus
+    expires_at: datetime
+
+
+class EnrollmentRequestRead(BaseModel):
+    """A pending request as an administrator sees it.
+
+    Carries no certificate and no key material: an administrator is deciding
+    whether to certify a key, not handling one.
+    """
+
+    id: uuid.UUID
+    site_id: uuid.UUID
+    status: EnrollmentRequestStatus
+    probe_kind: ProbeKind
+    verification_code: str
+    public_key_fingerprint: str
+    hostname: str | None
+    # Observed by the server rather than claimed by the requester.
+    source_ip: str | None
+    expires_at: datetime
+    created_at: datetime
+    decided_at: datetime | None
+    probe_id: uuid.UUID | None
+
+
+class EnrollmentRequestPoll(BaseModel):
+    """The requester's view while waiting, and its material once approved."""
+
+    status: EnrollmentRequestStatus
+    enrollment: EnrollResponse | None = Field(
+        default=None, description="Present only once an administrator has approved"
+    )
 
 
 class EnrollRequest(BaseModel):

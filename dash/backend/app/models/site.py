@@ -8,8 +8,9 @@ from __future__ import annotations
 
 import uuid
 
-from sqlalchemy import JSON, ForeignKey, String, UniqueConstraint
+from sqlalchemy import JSON, Boolean, ForeignKey, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.sql import expression
 
 from app.db.base import Base
 from app.db.mixins import TimestampMixin, UUIDPrimaryKeyMixin
@@ -40,3 +41,10 @@ class Site(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
     )
     tags: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    # Whether a machine at this site may ask to enrol without a token, to be
+    # approved afterwards. Off by default: it makes an unauthenticated endpoint
+    # reachable, so it is a decision an administrator takes for a site during a
+    # rollout rather than a standing state.
+    allow_open_enrollment: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=expression.false()
+    )
