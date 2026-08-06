@@ -221,6 +221,12 @@ class Settings(BaseSettings):
     # Upstream feed endpoints (overridable, e.g. for an internal mirror). NVD
     # accepts an optional API key to raise its rate limit; never hard-code it.
     nvd_api_url: str = "https://services.nvd.nist.gov/rest/json/cves/2.0"
+    # How far the first NVD sync reaches back. Later syncs resume from the last
+    # success, so this only governs a cold start.
+    nvd_initial_window_days: int = 30
+    # A ceiling on pages per run: a wide window must not turn one scheduled sync
+    # into an unbounded crawl.
+    nvd_max_pages_per_sync: int = 20
     nvd_api_key: str | None = None
     kev_feed_url: str = (
         "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
