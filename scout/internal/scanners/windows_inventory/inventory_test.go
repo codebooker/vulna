@@ -473,3 +473,50 @@ func TestIconReferenceToAnX64BinaryResolvesToX64(t *testing.T) {
 		t.Errorf("architecture = %q, want %q", arch, ArchX64)
 	}
 }
+
+func TestDriversAreReportedAsDriversNotApplications(t *testing.T) {
+	packages, err := NormalizePackages([]RawPackage{
+		{
+			DisplayName: "NVIDIA Display Driver", DisplayVersion: "31.0.15.3623",
+			Publisher: "NVIDIA Corporation", Architecture: ArchX64, Kind: PackageKindDriver,
+		},
+		{
+			DisplayName: "Google Chrome", DisplayVersion: "120.0.6099.109",
+			Publisher: "Google LLC", Architecture: ArchX64,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	kinds := map[string]string{}
+	for _, p := range packages {
+		kinds[p.Name] = p.Kind
+	}
+	if kinds["NVIDIA Display Driver"] != PackageKindDriver {
+		t.Errorf("driver kind = %q", kinds["NVIDIA Display Driver"])
+	}
+	// An entry that reports no kind is an application, which is what every
+	// collector predating drivers could see.
+	if kinds["Google Chrome"] != PackageKindApplication {
+		t.Errorf("application kind = %q", kinds["Google Chrome"])
+	}
+}
+
+func TestADriverAndAnApplicationOfTheSameNameStaySeparate(t *testing.T) {
+	// Some vendors ship a control panel and a driver under one product name.
+	// Collapsing them would hide whichever was seen second.
+	packages, err := NormalizePackages([]RawPackage{
+		{DisplayName: "Realtek Audio", DisplayVersion: "1.0", Architecture: ArchX64},
+		{
+			DisplayName: "Realtek Audio", DisplayVersion: "6.0.9556.1",
+			Architecture: ArchX64, Kind: PackageKindDriver,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(packages) != 2 {
+		t.Fatalf("got %d entries, want the driver and the application kept apart", len(packages))
+	}
+}

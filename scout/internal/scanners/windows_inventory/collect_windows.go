@@ -99,6 +99,12 @@ func readPackages(ctx context.Context) ([]RawPackage, error) {
 	packages = append(packages, userPackages...)
 	failures = append(failures, userFailures...)
 
+	// Drivers have no uninstall entry, so a software inventory alone never sees
+	// them — and a signed-but-vulnerable driver is a route to kernel mode.
+	drivers, driverFailures := readDrivers(ctx)
+	packages = append(packages, drivers...)
+	failures = append(failures, driverFailures...)
+
 	// Only fail when nothing at all could be read, which means the registry is
 	// genuinely unavailable rather than a view simply being absent.
 	if len(packages) == 0 && len(failures) > 0 {

@@ -79,6 +79,14 @@ func ArchitectureFromPEMachine(machine uint16) string {
 	}
 }
 
+// What a reported entry is. Drivers are collected from a different place and
+// correlate differently, and an operator triaging a kernel-mode driver finding
+// needs to know that is what it is.
+const (
+	PackageKindApplication = "application"
+	PackageKindDriver      = "driver"
+)
+
 // RawPackage is one installed-software entry exactly as a platform collector
 // found it. No interpretation has happened yet.
 type RawPackage struct {
@@ -92,6 +100,8 @@ type RawPackage struct {
 	// True for entries Windows itself hides from Add/Remove Programs: runtime
 	// fragments, patch stubs, and installer bookkeeping.
 	SystemComponent bool
+	// Application or driver; empty means application.
+	Kind string
 }
 
 // RawOS is the operating-system identity as the platform collector read it.
@@ -123,6 +133,9 @@ type Package struct {
 	Publisher    *string `json:"publisher"`
 	ProductKey   *string `json:"product_key"`
 	InstallDate  *string `json:"install_date"`
+	// Carried so the orchestrator can tell a kernel-mode driver from an
+	// application without inferring it from the name.
+	Kind string `json:"kind"`
 }
 
 // OperatingSystem is the normalized OS identity in the uploaded payload.
@@ -186,10 +199,14 @@ func NormalizePackages(raw []RawPackage) ([]Package, error) {
 		}
 		architecture := strings.TrimSpace(entry.Architecture)
 		if architecture == "" {
-			architecture = "unknown"
+			architecture = ArchUnknown
+		}
+		kind := entry.Kind
+		if kind == "" {
+			kind = PackageKindApplication
 		}
 		key := strings.ToLower(name)
-		identity := key + "\x00" + strings.ToLower(architecture)
+		identity := key + "\x00" + strings.ToLower(architecture) + "\x00" + kind
 		if at, duplicate := seen[identity]; duplicate {
 			// The same product can appear in more than one hive — two users with
 			// their own per-user copy, at different versions. The orchestrator
@@ -218,6 +235,7 @@ func NormalizePackages(raw []RawPackage) ([]Package, error) {
 			// it this way. Diverging would silently split one product's history.
 			ProductKey:  optional(key, maxProductKeyLength),
 			InstallDate: normalizeInstallDate(entry.InstallDate),
+			Kind:        kind,
 		})
 	}
 	return packages, nil
