@@ -53,3 +53,32 @@ export interface EnrollmentCommand {
   commands: Record<string, string>;
   verification: string;
 }
+
+/** Where an interactive enrolment request stands. */
+export type EnrollmentRequestStatus = 'pending' | 'approved' | 'denied' | 'expired';
+
+/**
+ * A machine asking to enrol, with no token to present.
+ *
+ * What an administrator approves here is a *key*, not a name. `verification_code`
+ * is derived from the public key inside the machine's certificate request, so
+ * matching it against the code shown on that machine confirms which key is about
+ * to be certified. `hostname` is self-reported and shown only to help recognize
+ * the machine — an impostor can claim any name it likes, but not another
+ * machine's key, and so not another machine's code.
+ */
+export interface EnrollmentRequestSummary {
+  id: string;
+  site_id: string;
+  status: EnrollmentRequestStatus;
+  probe_kind: ProbeKind;
+  verification_code: string;
+  public_key_fingerprint: string;
+  hostname: string | null;
+  /** Observed by the server rather than claimed by the requester. */
+  source_ip: string | null;
+  expires_at: string;
+  created_at: string;
+  decided_at: string | null;
+  probe_id: string | null;
+}

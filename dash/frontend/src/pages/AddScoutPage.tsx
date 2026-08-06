@@ -9,6 +9,7 @@ import { Button } from '../components/ui/button';
 import { Field, Select } from '../components/ui/input';
 import { Code, CodeBlock } from '../components/ui/misc';
 import { InlineError } from '../components/ui/states';
+import { PendingEnrollments } from '../components/PendingEnrollments';
 import type { Site } from '../types/inventory';
 import type {
   EnrollmentCommand,
@@ -157,7 +158,9 @@ export function AddScoutPage() {
       </p>
       {error && <InlineError message={error} className="mb-3" />}
 
-      <div className="flex flex-wrap items-end gap-2">
+      <PendingEnrollments siteId={siteId || undefined} />
+
+      <div className="mt-6 flex flex-wrap items-end gap-2">
         <Field label="Site" htmlFor="scout-site" className="min-w-40 flex-1">
           <Select id="scout-site" value={siteId} onChange={(e) => setSiteId(e.target.value)}>
             {sites.map((s) => (

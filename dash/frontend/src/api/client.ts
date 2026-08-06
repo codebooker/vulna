@@ -86,6 +86,7 @@ import type { Preset, PresetPreview } from '../types/presets';
 import type {
   EnrollmentCommand,
   EnrollmentTokenRequest,
+  EnrollmentRequestSummary,
   EnrollmentTokenSummary,
 } from '../types/remote';
 import type { Report } from '../types/report';
@@ -1969,6 +1970,31 @@ export const api = {
       method: 'POST',
       token,
     });
+  },
+
+  // --- Interactive enrolment: machines asking to be admitted ---
+  listEnrollmentRequests(
+    token: string,
+    params: { siteId?: string } = {},
+  ): Promise<Page<EnrollmentRequestSummary>> {
+    const query = new URLSearchParams();
+    if (params.siteId) query.set('site_id', params.siteId);
+    const suffix = query.size > 0 ? `?${query.toString()}` : '';
+    return request<Page<EnrollmentRequestSummary>>(`/api/v1/probes/enrollment-requests${suffix}`, {
+      token,
+    });
+  },
+  approveEnrollmentRequest(token: string, requestId: string): Promise<EnrollmentRequestSummary> {
+    return request<EnrollmentRequestSummary>(
+      `/api/v1/probes/enrollment-requests/${requestId}/approve`,
+      { method: 'POST', token },
+    );
+  },
+  denyEnrollmentRequest(token: string, requestId: string): Promise<EnrollmentRequestSummary> {
+    return request<EnrollmentRequestSummary>(
+      `/api/v1/probes/enrollment-requests/${requestId}/deny`,
+      { method: 'POST', token },
+    );
   },
 };
 
