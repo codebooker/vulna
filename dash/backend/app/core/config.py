@@ -217,6 +217,14 @@ class Settings(BaseSettings):
     # not_before/expires_at.
     job_default_ttl_minutes: int = 240
 
+    # How often each VulnaAgent is asked to inventory itself. An agent is meant to
+    # be installed once and keep reporting, so this is a fleet-wide cadence rather
+    # than a per-endpoint schedule.
+    agent_inventory_interval_minutes: int = 720
+    # Cap per sweep so a fleet that all falls due together is worked through over
+    # several sweeps instead of queueing thousands of jobs at once.
+    agent_inventory_max_dispatch_per_sweep: int = 50
+
     # ---- VulnaWatch intelligence feeds (Phase 7) ---------------------------
     # Upstream feed endpoints (overridable, e.g. for an internal mirror). NVD
     # accepts an optional API key to raise its rate limit; never hard-code it.

@@ -16,6 +16,7 @@ from app.models.background_task import BackgroundTask
 from app.models.enums import FeedSource, ReportType
 from app.models.scan_job import ScanJob
 from app.services import (
+    agent_schedule,
     analytics,
     intelligence,
     notify,
@@ -42,6 +43,9 @@ async def system_sweep(
     now = datetime.now(UTC)
     return {
         "schedules": await scheduler.run_due_schedules(
+            session, settings, organization_id=task.organization_id, now=now
+        ),
+        "agent_inventories": await agent_schedule.dispatch_due_agent_inventories(
             session, settings, organization_id=task.organization_id, now=now
         ),
         "reaped_jobs": await reaper.reap_stale_jobs(
