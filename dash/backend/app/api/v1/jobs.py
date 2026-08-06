@@ -155,6 +155,19 @@ async def create_agent_inventory(
     resolved here rather than supplied, since on a freshly imaged machine no
     discovery has ever seen it and there would be nothing for an operator to name.
     """
+    # The same gates every other job-creation route applies. An inventory job is
+    # cheaper than a scan but it still reaches a real endpoint and still produces
+    # findings, so it does not get a lighter set of checks.
+    org = await session.get(Organization, operator.organization_id)
+    if org is not None and is_demo_mode(org):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                "Demo mode is read-only and cannot run real jobs. Disable demo mode "
+                "in Settings to assess real endpoints."
+            ),
+        )
+
     probe = await session.get(Probe, payload.probe_id)
     if probe is None or probe.organization_id != operator.organization_id:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Endpoint not found")
@@ -165,6 +178,20 @@ async def create_agent_inventory(
         not_found_detail="Endpoint not found",
         permission_key="jobs.create",
     )
+    # jobs.create alone is not enough: a pentest approver holds it so it can request
+    # an active web assessment, but is deliberately not allowed to create ordinary
+    # work. Dispatching inventory is ordinary work.
+    if not await authorization.has_permission(
+        session,
+        operator,
+        "jobs.manage",
+        scope_type=GrantScopeType.SITE,
+        scope_id=probe.site_id,
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Creating jobs requires the operator or administrator role",
+        )
     if probe.status != ProbeStatus.ENROLLED:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -182,7 +209,8 @@ async def create_agent_inventory(
             probe,
             settings,
             asset_id=asset.id,
-            created_by=operator.id,
+            # Matches every other job path: a non-user principal records no actor.
+            created_by=authorization.user_actor_id(operator),
         )
     except JobValidationError as exc:
         raise HTTPException(

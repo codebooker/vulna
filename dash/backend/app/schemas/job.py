@@ -191,6 +191,8 @@ class ResultIngestSummary(BaseModel):
     findings_created: int = 0
     findings_updated: int = 0
     findings_reopened: int = 0
+    # Findings closed because this census no longer observes them.
+    findings_resolved: int = 0
     packages_seen: int = 0
     packages_added: int = 0
     packages_updated: int = 0

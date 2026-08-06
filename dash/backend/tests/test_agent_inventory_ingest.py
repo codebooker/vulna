@@ -11,6 +11,7 @@ from app.models.asset import Asset, AssetIdentifier
 from app.models.cve import CveProductIndex, CveRecord
 from app.models.enums import (
     AssetType,
+    FindingStatus,
     FindingType,
     IdentifierType,
     ProbeKind,
@@ -27,6 +28,7 @@ from app.services.jobs import create_agent_inventory_job
 from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import flag_modified
 
 from tests.conftest import probe_cert_headers, start_job_attempt
 
@@ -329,3 +331,206 @@ async def test_dispatch_endpoint_refuses_a_scout(
 
     assert response.status_code == 422, response.text
     assert "VulnaAgent" in response.text
+
+
+# ---------------------------------------------------------------------------
+# Authorization: the dispatch endpoint gets the same gates as every other job route
+# ---------------------------------------------------------------------------
+
+
+async def test_dispatch_is_refused_in_demo_mode(
+    client: AsyncClient,
+    admin_headers: dict[str, str],
+    db_session: AsyncSession,
+    organization: Organization,
+) -> None:
+    """Demo mode is read-only; it must not reach a real endpoint."""
+    agent, _ = await _agent_topology(db_session, organization)
+    organization.settings_json = {"demo_mode": True}
+    flag_modified(organization, "settings_json")
+    await db_session.commit()
+
+    response = await client.post(
+        "/api/v1/jobs/agent-inventory",
+        json={"probe_id": str(agent.id)},
+        headers=admin_headers,
+    )
+
+    assert response.status_code == 403, response.text
+    assert "Demo mode" in response.text
+
+
+async def test_pentest_approver_cannot_dispatch_inventory(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    organization: Organization,
+    pentest_approver_headers: dict[str, str],
+) -> None:
+    """jobs.create alone is not enough to create ordinary work.
+
+    A pentest approver holds jobs.create so it can request an active web
+    assessment, and is deliberately blocked from creating ordinary scans. An
+    inventory job produces findings just as a scan does, so the same bar applies.
+    """
+    agent, _ = await _agent_topology(db_session, organization)
+    await db_session.commit()
+
+    response = await client.post(
+        "/api/v1/jobs/agent-inventory",
+        json={"probe_id": str(agent.id)},
+        headers=pentest_approver_headers,
+    )
+
+    assert response.status_code == 403, response.text
+    assert "operator or administrator" in response.text
+
+
+async def test_viewer_cannot_dispatch_inventory(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    organization: Organization,
+    viewer_headers: dict[str, str],
+) -> None:
+    agent, _ = await _agent_topology(db_session, organization)
+    await db_session.commit()
+
+    response = await client.post(
+        "/api/v1/jobs/agent-inventory",
+        json={"probe_id": str(agent.id)},
+        headers=viewer_headers,
+    )
+
+    assert response.status_code == 403, response.text
+
+
+# ---------------------------------------------------------------------------
+# Resolution: patching the software must close the finding
+# ---------------------------------------------------------------------------
+
+
+async def _upload(
+    client: AsyncClient, agent: Probe, job_id: str, headers: dict[str, str], payload: dict
+) -> dict:
+    response = await client.post(
+        f"/api/v1/probes/{agent.id}/jobs/{job_id}/results"
+        "?stage=inventory&scanner=windows_inventory",
+        headers=headers,
+        content=json.dumps(payload),
+    )
+    assert response.status_code == 201, response.text
+    return dict(response.json())
+
+
+async def test_patching_the_software_resolves_the_finding(
+    client: AsyncClient,
+    admin_headers: dict[str, str],
+    db_session: AsyncSession,
+    organization: Organization,
+) -> None:
+    """The behaviour that makes findings trustworthy: they have to close.
+
+    A finding created once and never resolved means a remediated host keeps
+    reporting a vulnerability it no longer has, which is worse than not reporting
+    it at all — the operator stops believing any of them.
+    """
+    agent, asset = await _agent_topology(db_session, organization)
+    await _seed_chrome_cve(db_session)
+
+    # First run: vulnerable Chrome, so a finding is created.
+    first = await create_agent_inventory_job(
+        db_session, agent, get_settings(), asset_id=asset.id, created_by=None
+    )
+    await db_session.commit()
+    _, headers = await start_job_attempt(client, str(agent.id), agent.certificate_fingerprint)
+    body = await _upload(client, agent, str(first.id), headers, AGENT_PAYLOAD)
+    assert body["findings_created"] == 2  # the package and the OS
+
+    finding = await db_session.scalar(
+        select(Finding).where(
+            Finding.asset_id == asset.id,
+            Finding.finding_type == FindingType.VULNERABILITY,
+        )
+    )
+    assert finding is not None
+    assert finding.status is FindingStatus.NEW
+
+    # Second run: Chrome patched past the affected range, OS unchanged.
+    patched = json.loads(json.dumps(AGENT_PAYLOAD))
+    patched["packages"][0]["version"] = "121.0.6167.85"
+    second = await create_agent_inventory_job(
+        db_session, agent, get_settings(), asset_id=asset.id, created_by=None
+    )
+    await db_session.commit()
+    _, headers = await start_job_attempt(client, str(agent.id), agent.certificate_fingerprint)
+    body = await _upload(client, agent, str(second.id), headers, patched)
+
+    assert body["findings_resolved"] == 1, body
+
+    db_session.expunge_all()
+    refreshed = await db_session.get(Finding, finding.id)
+    assert refreshed is not None
+    assert refreshed.status is FindingStatus.RESOLVED
+    assert refreshed.resolved_at is not None
+
+    # The OS finding is untouched: that software was not patched.
+    os_finding = await db_session.scalar(
+        select(Finding).where(
+            Finding.asset_id == asset.id,
+            Finding.finding_type == FindingType.MISSING_PATCH,
+        )
+    )
+    assert os_finding is not None
+    assert os_finding.status is FindingStatus.NEW
+
+
+async def test_uninstalling_the_software_resolves_the_finding(
+    client: AsyncClient,
+    admin_headers: dict[str, str],
+    db_session: AsyncSession,
+    organization: Organization,
+) -> None:
+    """Removal is remediation too — the package is simply gone from the census."""
+    agent, asset = await _agent_topology(db_session, organization)
+    await _seed_chrome_cve(db_session)
+
+    first = await create_agent_inventory_job(
+        db_session, agent, get_settings(), asset_id=asset.id, created_by=None
+    )
+    await db_session.commit()
+    _, headers = await start_job_attempt(client, str(agent.id), agent.certificate_fingerprint)
+    created = await _upload(client, agent, str(first.id), headers, AGENT_PAYLOAD)
+    assert created["findings_created"] == 2, created
+
+    removed = json.loads(json.dumps(AGENT_PAYLOAD))
+    removed["packages"] = [p for p in removed["packages"] if p["name"] != "Google Chrome"]
+    second = await create_agent_inventory_job(
+        db_session, agent, get_settings(), asset_id=asset.id, created_by=None
+    )
+    await db_session.commit()
+    _, headers = await start_job_attempt(client, str(agent.id), agent.certificate_fingerprint)
+    body = await _upload(client, agent, str(second.id), headers, removed)
+
+    assert body["packages_removed"] == 1, body
+    assert body["findings_resolved"] == 1, body
+
+
+async def test_an_unchanged_host_resolves_nothing(
+    client: AsyncClient,
+    admin_headers: dict[str, str],
+    db_session: AsyncSession,
+    organization: Organization,
+) -> None:
+    """A repeat census must not churn findings that are still true."""
+    agent, asset = await _agent_topology(db_session, organization)
+    await _seed_chrome_cve(db_session)
+
+    for _ in range(2):
+        job = await create_agent_inventory_job(
+            db_session, agent, get_settings(), asset_id=asset.id, created_by=None
+        )
+        await db_session.commit()
+        _, headers = await start_job_attempt(client, str(agent.id), agent.certificate_fingerprint)
+        body = await _upload(client, agent, str(job.id), headers, AGENT_PAYLOAD)
+
+    assert body["findings_resolved"] == 0, body
+    assert body["findings_created"] == 0  # already known, not duplicated

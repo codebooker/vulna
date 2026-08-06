@@ -94,7 +94,10 @@ from app.services.notifications import EventType, NotificationEvent
 from app.services.notify import emit_event
 from app.services.nuclei_parser import parse_nuclei_jsonl
 from app.services.policy import build_policy_document
-from app.services.remediation import finalize_scanner_verification
+from app.services.remediation import (
+    finalize_scanner_verification,
+    resolve_unobserved_inventory_findings,
+)
 from app.services.remote_scout import build_install_commands
 from app.services.scan_observability import (
     apply_progress,
@@ -103,6 +106,7 @@ from app.services.scan_observability import (
     sanitize_label,
 )
 from app.services.signing import document_hash, get_signer
+from app.services.software_correlation import SCANNER_NAME as SOFTWARE_SCANNER_NAME
 from app.services.software_correlation import (
     correlate_asset_software,
     correlate_operating_system,
@@ -1784,6 +1788,11 @@ async def upload_job_results(
                 source=_INVENTORY_SOURCES_BY_SCANNER[scanner],
                 now=now,
             )
+            # Correlation re-queries the inventory, and this session runs with
+            # autoflush disabled, so without an explicit flush a package just
+            # marked removed still reads as installed — it would be re-reported
+            # and never resolve.
+            await session.flush()
             # Inventory only becomes useful once it is correlated: without this the
             # packages are recorded and nothing is ever reported about them. Run it
             # here so every collector — local or credentialed — produces findings
@@ -1804,6 +1813,17 @@ async def upload_job_results(
             findings = await ingest_findings(
                 session, job=job, parsed=correlation.findings + os_findings, now=now
             )
+            # An inventory upload is a complete census of this asset, so anything
+            # previously reported and not re-observed has been patched or removed.
+            # Without this, findings are created once and never close.
+            resolved = await resolve_unobserved_inventory_findings(
+                session,
+                job=job,
+                asset_id=job.asset_id,
+                scanner=SOFTWARE_SCANNER_NAME,
+                seen_keys=findings.seen_keys,
+                now=now,
+            )
             result = ResultIngestSummary(
                 packages_seen=inventory.packages_seen,
                 packages_added=inventory.packages_added,
@@ -1812,6 +1832,7 @@ async def upload_job_results(
                 findings_seen=findings.findings_seen,
                 findings_created=findings.findings_created,
                 findings_updated=findings.findings_updated,
+                findings_resolved=resolved,
                 change_events=findings.change_events,
             )
         else:

@@ -233,3 +233,61 @@ async def expire_risk_acceptances(session: AsyncSession, now: datetime) -> int:
             )
         count += 1
     return count
+
+
+async def resolve_unobserved_inventory_findings(
+    session: AsyncSession,
+    *,
+    job: ScanJob,
+    asset_id: uuid.UUID,
+    scanner: str,
+    seen_keys: set[str],
+    now: datetime,
+) -> int:
+    """Resolve inventory findings this asset no longer exhibits.
+
+    Deliberately not :func:`apply_verification`, which answers a different
+    question. That one is a *targeted* recheck: an operator names the findings a
+    rescan should verify, and anything unnamed is left alone because the scan may
+    never have looked at it.
+
+    An inventory upload is the opposite — a complete census of what is installed
+    on one asset. Correlation runs over every current package plus the operating
+    system, so a previously reported finding that is absent from this run is
+    absent because the software was patched or removed. Requiring it to be named
+    in advance would mean nothing ever closes: routine collection names nothing,
+    which is why inventory findings accumulated forever.
+
+    Only findings from the same scanner namespace and the same asset are
+    considered, so the absence of one collector can never resolve another's work.
+    """
+    open_findings = (
+        await session.execute(
+            select(Finding).where(
+                Finding.organization_id == job.organization_id,
+                Finding.asset_id == asset_id,
+                Finding.scanner_name == scanner,
+                Finding.status.not_in(
+                    (FindingStatus.RESOLVED, FindingStatus.RISK_ACCEPTED)
+                ),
+            )
+        )
+    ).scalars().all()
+
+    resolved = 0
+    for finding in open_findings:
+        finding.last_verified_at = now
+        if finding.canonical_finding_key in seen_keys:
+            continue  # still installed and still affected
+        finding.status = FindingStatus.RESOLVED
+        finding.resolved_at = now
+        await sla.complete_finding(session, finding, now=now)
+        _emit(
+            session,
+            finding,
+            ChangeEventType.FINDING_RESOLVED,
+            f"Resolved (no longer present): {finding.title}",
+            finding.severity.value,
+        )
+        resolved += 1
+    return resolved
