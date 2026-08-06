@@ -35,6 +35,11 @@ type Status struct {
 	LastReportAt     string `json:"last_report_at,omitempty"`
 	PendingUploads   int    `json:"pending_uploads"`
 	AwaitingApproval bool   `json:"awaiting_approval"`
+	// Set while an interactive enrolment request is waiting to be decided. The
+	// code is what an administrator matches in VulnaDash, so the tray has to be
+	// able to show it: on a machine installed by double-click, the tray is the
+	// only place the person standing there can read it.
+	VerificationCode string `json:"verification_code,omitempty"`
 	UpdatedAt        string `json:"updated_at"`
 }
 

@@ -65,6 +65,16 @@ func (v View) MenuLines() []string {
 		"Status: " + v.ConnectionText(),
 		"Version: " + v.VersionText(),
 	}
+	if v.Status.VerificationCode != "" {
+		// The only reason this machine is not reporting yet, and the one thing the
+		// person standing at it can act on. An installer that ran silently printed
+		// this code nowhere else, so it goes directly under the status rather than
+		// at the bottom of the list.
+		lines = append(lines,
+			"Verification code: "+v.Status.VerificationCode,
+			"Approve this PC in VulnaDash to finish setup.",
+		)
+	}
 	if v.Status.ServerURL != "" {
 		lines = append(lines, "VulnaDash: "+v.Status.ServerURL)
 	}

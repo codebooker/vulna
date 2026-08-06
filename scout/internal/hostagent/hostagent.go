@@ -395,6 +395,59 @@ func runRun(args []string, stdout, stderr io.Writer) int {
 //
 // Both the console path and the Windows service path funnel through here, so
 // there is exactly one description of what running the agent means.
+// completePendingEnrollment finishes an interactive enrolment the installer began.
+//
+// The installer asks and exits; the service waits. That split is what keeps a
+// double-click install from blocking on a person in another room deciding whether
+// to approve it, and it is also what lets a machine that was powered off during
+// the decision pick the answer up at next boot.
+//
+// The verification code is republished on every poll so the tray can show it. On a
+// machine installed by double-click there is no console output to read it from, so
+// without this the person standing at the machine has nothing to match against.
+func completePendingEnrollment(
+	ctx context.Context, cfg config.Config, store *storage.Store, stdout, stderr io.Writer,
+) error {
+	pending, ok, err := store.LoadPending()
+	if err != nil || !ok {
+		return err
+	}
+	serverURL := pending.ServerURL
+	if serverURL == "" {
+		serverURL = cfg.ServerURL
+	}
+	httpClient, err := api.NewEnrollHTTPClient(cfg.ServerCAPath, cfg.InsecureSkipVerify)
+	if err != nil {
+		return err
+	}
+
+	publish := func(status string) {
+		_ = WriteStatus(cfg.StateDir, Status{
+			ServerURL:        serverURL,
+			AwaitingApproval: true,
+			VerificationCode: pending.VerificationCode,
+			LastError:        status,
+		})
+	}
+	fmt.Fprintf(stdout, "vulnaagent: awaiting approval; verification code %s\n", pending.VerificationCode)
+	publish("waiting for approval")
+
+	state, err := enrollment.AwaitApproval(
+		ctx, httpClient, pending, store, enrollment.DefaultPollInterval, publish,
+	)
+	if err != nil {
+		if errors.Is(err, enrollment.ErrRequestRejected) {
+			// Not a transient failure and not something a restart fixes. Say so and
+			// stop, rather than looping against a decision that will not change.
+			fmt.Fprintf(stderr, "vulnaagent: %v; ask again with 'vulnaagent request'\n", err)
+			_ = WriteStatus(cfg.StateDir, Status{ServerURL: serverURL, LastError: err.Error()})
+		}
+		return err
+	}
+	fmt.Fprintf(stdout, "vulnaagent: approved and enrolled as %s\n", state.ProbeID)
+	return nil
+}
+
 func Serve(ctx context.Context, cfg config.Config, stdout, stderr io.Writer) int {
 	store, err := storage.New(cfg.StateDir)
 	if err != nil {
@@ -402,7 +455,17 @@ func Serve(ctx context.Context, cfg config.Config, stdout, stderr io.Writer) int
 		return 1
 	}
 	if !store.IsEnrolled() {
-		fmt.Fprintln(stderr, "vulnaagent: not enrolled; run 'vulnaagent enroll' first")
+		// An installer that waited here would hang until somebody opened a browser
+		// and clicked approve. It submits the request and exits; finishing the wait
+		// is the service's job, which is why this runs before the not-enrolled
+		// refusal rather than instead of it.
+		if err := completePendingEnrollment(ctx, cfg, store, stdout, stderr); err != nil {
+			fmt.Fprintf(stderr, "vulnaagent: %v\n", err)
+			return 1
+		}
+	}
+	if !store.IsEnrolled() {
+		fmt.Fprintln(stderr, "vulnaagent: not enrolled; run 'vulnaagent enroll' or 'vulnaagent request' first")
 		return 1
 	}
 	state, err := store.LoadState()

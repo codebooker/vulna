@@ -122,3 +122,35 @@ func TestRelativeTime(t *testing.T) {
 		}
 	}
 }
+
+func TestMenuShowsTheVerificationCodeWhileWaiting(t *testing.T) {
+	view := View{Status: hostagent.Status{
+		AwaitingApproval: true,
+		VerificationCode: "7425-139A",
+		Version:          "0.1.0",
+	}}
+	lines := view.MenuLines()
+	if view.ConnectionText() != "awaiting approval" {
+		t.Errorf("unexpected status %q", view.ConnectionText())
+	}
+	var found bool
+	for _, line := range lines {
+		if strings.Contains(line, "7425-139A") {
+			found = true
+		}
+	}
+	// On a machine installed by double-click, the tray is the only place this code
+	// is legible. If it is missing, nobody can approve the machine.
+	if !found {
+		t.Errorf("verification code missing from menu: %q", lines)
+	}
+}
+
+func TestMenuOmitsTheCodeOnceEnrolled(t *testing.T) {
+	view := View{Status: hostagent.Status{Connected: true, Version: "0.1.0"}}
+	for _, line := range view.MenuLines() {
+		if strings.Contains(line, "Verification code") {
+			t.Errorf("code shown after enrolment: %q", line)
+		}
+	}
+}
