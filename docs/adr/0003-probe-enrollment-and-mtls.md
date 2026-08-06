@@ -17,8 +17,12 @@ authenticates on every subsequent request.
 
 The orchestrator runs a small internal CA (ECDSA P-256). Enrollment:
 
-1. An administrator mints a **single-use, 15-minute** token for a site. The
-   token secret is shown once and stored only as a SHA-256 hash.
+1. An administrator mints a token for a site. The token secret is shown once and
+   stored only as a SHA-256 hash. Originally single-use and 15 minutes;
+   [ADR 0046](0046-self-scoped-windows-agent.md) amends this to a choice of
+   lifetime and reuse cap, either of which may be unlimited, bounded by
+   revocation. ADR 0046 also adds a second path in which a machine submits a
+   request with no token and an administrator approves it afterwards.
 2. The probe generates its own P-256 key pair locally and sends a **CSR** plus
    the token.
 3. The server validates/consumes the token, signs the CSR into a

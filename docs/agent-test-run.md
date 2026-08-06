@@ -17,9 +17,17 @@ the registry read:
 - a terminal failure reported back precisely
 
 The collector refused with *"Windows software inventory requires a Windows host
-(running darwin)"*, which is the correct behavior off Windows. On the VM that step
-collects instead, and the remaining unproven surface is `collect_windows.go` plus
-the MSI.
+(running darwin)"*, which is the correct behavior off Windows.
+
+Since then, `collect_windows.go` has been exercised on real Windows hardware:
+software and driver collection, architecture read from the PE header, OS build
+correlation, and both correct positives and correct negatives (a browser one patch
+ahead produced zero findings; one patch behind produced hundreds). The interactive
+enrolment path has been run end to end against a live server with the real binary.
+
+**Still unproven: the MSI itself**, including the installer's VulnaDash-address
+dialog, and the Windows *service* path — every run so far has been a console
+process. Treat both as unverified.
 
 ## 1. VulnaDash
 
@@ -72,6 +80,10 @@ openssl x509 -in caddy-root.crt -noout -subject
 
 ## 3. Mint an agent-kind token
 
+This is the unattended path, and the one to use for a scripted test run. To
+exercise the interactive path instead — where the machine asks and an
+administrator approves — skip to [§4b](#4b-alternative-enrol-by-request-instead-of-by-token).
+
 Kind is fixed by the token, never chosen by the endpoint, so this must say `agent`.
 
 ```bash
@@ -109,9 +121,55 @@ $env:VULNAAGENT_ENROLL_TOKEN = "vscout_..."
 State lands in `%ProgramData%\Vulna\agent`. Run elevated: reading machine-wide
 uninstall keys needs it, and the service runs as LocalSystem for the same reason.
 
+## 4b. Alternative: enrol by request instead of by token
+
+Exercises the path a double-click install takes. Open the site for requests first —
+it is closed by default, and that default is deliberate:
+
+```bash
+curl -sk -X PATCH https://localhost/api/v1/sites/<site> \
+  -H "Authorization: Bearer $JWT" -H 'Content-Type: application/json' \
+  -d '{"allow_open_enrollment": true}'
+```
+
+On the VM, with no token anywhere:
+
+```powershell
+.\vulnaagent-windows-amd64.exe request `
+  -server https://<host>:8443 -site <site-code> -server-ca C:\caddy-root.crt
+```
+
+It prints a verification code and waits. `-wait=false` submits and exits instead,
+which is what the MSI does; the service then finishes the wait on startup.
+
+Approve it in **Appliances → Add an endpoint → Awaiting approval**, matching the
+code on the VM's screen. Or by API:
+
+```bash
+curl -sk https://localhost/api/v1/probes/enrollment-requests \
+  -H "Authorization: Bearer $JWT"
+curl -sk -X POST https://localhost/api/v1/probes/enrollment-requests/<id>/approve \
+  -H "Authorization: Bearer $JWT"
+```
+
+The agent finishes on its next poll. Worth checking rather than assuming, because
+it is the whole security claim: the code must be the first eight hex characters of
+the request's `public_key_fingerprint`, and the issued certificate's public key
+must equal the agent's local `client_key.pem` public half.
+
+```bash
+openssl x509 -in client_cert.pem -noout -pubkey | openssl pkey -pubin -outform DER | shasum -a 256
+openssl pkey -in client_key.pem -pubout -outform DER | shasum -a 256
+```
+
+Both digests must match, and match the fingerprint the queue showed. A machine
+enrolled this way needs no separate approval in §5 — approving the request *is* the
+approval.
+
 ## 5. Approve
 
-An unapproved endpoint heartbeats but is never dispatched work.
+Token-enrolled endpoints only. An unapproved endpoint heartbeats but is never
+dispatched work.
 
 ```bash
 curl -sk -X POST https://localhost/api/v1/probes/<probe-id>/approve \
@@ -155,9 +213,23 @@ curl -sk "https://localhost/api/v1/findings?asset_id=<asset-id>" -H "Authorizati
 - the asset's `operating_system` reading like `Windows 11 Pro 23H2 10.0.22631.3737`
   — the trailing revision is the point, since a bare build cannot distinguish a
   patched host from an unpatched one
+- kernel-mode drivers present alongside applications. Filter the software list on
+  the driver kind; a host with zero drivers reported means the driver collector
+  did not run, not that the machine has none.
 - findings only if the local CVE cache has matching records. A fresh instance has
   not synced NVD, so **zero findings is expected and is not a failure.** Judge
   correlation by seeding a CVE or after a feed sync, not on first run.
+
+Inventory also dispatches on its own, fleet-wide, without anything in §6. A quiet
+agent that reports on schedule is working; §6 only forces it to happen now.
+
+### The tray *(Windows, unproven)*
+
+Installed by the MSI, and not present when running the bare binary. It reads the
+status file the service publishes and shows connection state, version, and — while
+an endpoint is waiting — its verification code. It is the only place that code is
+legible after a silent install, so if it is blank during §4b, treat that as a
+defect rather than cosmetic.
 
 ## Verify the scope limit holds
 
@@ -188,6 +260,10 @@ from probes p where p.id = '<probe-id>';
 | Zero findings | NVD not synced on a fresh instance |
 | Agent heartbeats before approval | intended; only revoked/disabled are refused |
 | No KB/hotfix list | not implemented — the OS build revision is what is reported |
+| Stuck on "awaiting approval" | nobody has approved it; check the queue in VulnaDash |
+| Request rejected with "not accepting enrolment requests" | the site has not set `allow_open_enrollment`, or the site code is wrong — both answer identically on purpose |
+| No tray icon | the tray is a per-user process started at logon and is installed only by the MSI |
+| Per-user software missing | that user's registry hive was not loaded when collection ran |
 | Frontend tests fail locally | Node 26 incompatibility, not a repo defect — see below |
 
 ### Running the frontend suite on Node 26
@@ -201,4 +277,4 @@ token and fail in a different combination each run. Both flags are needed.
 NODE_OPTIONS="--localstorage-file=$(mktemp)" npx vitest run --no-file-parallelism
 ```
 
-With both, the suite is green (41 files, 70 tests). On Node 22/24 neither is needed.
+With both, the suite is green. On Node 22/24 neither is needed.

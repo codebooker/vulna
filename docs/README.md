@@ -15,8 +15,15 @@ Documentation is part of the product. Start here.
 ## Choose a topology
 
 Every topology starts with the central appliance. It hosts the dashboard, API,
-database, scheduler, workers, reports, and a scope-gated local Scout. Add an edge
-endpoint only when the appliance cannot directly reach a network.
+database, scheduler, workers, reports, and a scope-gated local Scout. Add a Scout
+or a Relay only when the appliance cannot directly reach a network.
+
+Reachability is not the only reason to add an endpoint. A VulnaAgent is about
+where the assessment happens, not what the appliance can reach: a host firewall
+makes a network scan of a PC find nothing while the software on that PC — Chrome,
+for example — is still vulnerable. An agent assesses a Windows host from the
+inside instead. Roaming laptops are the clearest case, because they are rarely on
+the network when a scan window opens.
 
 ## Deployment models
 
@@ -65,12 +72,31 @@ recommended default.
 Use when: a site can run Linux and WireGuard routing but should not host scanner
 engines. See [VulnaRelay](relay.md) and the [deployment guide](deployment.md).
 
+### Windows agents (pre-release)
+
+A self-scoped endpoint installed on one Windows PC, laptop, or server. It
+inventories that machine's installed software, kernel-mode drivers, and OS build
+and uploads them; VulnaDash correlates them against known CVEs. It holds no
+network scope, ships no scanner, and can only ever assess its own host.
+
+```
+                     ┌── VulnaAgent (desk PC)
+   VulnaDash ──mTLS──┼── VulnaAgent (roaming laptop)
+     (central)       └── VulnaAgent (file server)
+```
+
+Use when: a host firewall hides what is installed on a machine, or the machine is
+not on the network when scans run. This does not replace a Scout; the two answer
+different questions. Windows platforms are pre-release. See
+[VulnaAgent](agent.md).
+
 ## Task guides
 
 | I want to… | Guide |
 |---|---|
 | Install on one host | [installation](installation/README.md) |
 | Add a remote Scout or Relay | [endpoint deployment](deployment.md) · [Relay security model](relay.md) |
+| Approve an endpoint waiting in the pending-request list | [VulnaAgent](agent.md) · [terminology](terminology.md) |
 | Approve networks and choose a scan preset | [quick start](quickstart.md) · [terminology](terminology.md) |
 | Track assets, tags, groups, and ownership | [asset context](asset-context.md) |
 | Understand a finding | [understanding findings](understanding-findings.md) |
@@ -87,7 +113,8 @@ engines. See [VulnaRelay](relay.md) and the [deployment guide](deployment.md).
 | Configure OIDC, SAML, JIT, or break-glass access | [single sign-on](sso.md) |
 | Provision users and groups from a directory | [SCIM provisioning](scim.md) |
 | Create scoped roles, service accounts, or API tokens | [authorization](authorization.md) |
-| Run read-only SSH or WinRM software inventory | [authenticated inventory](authenticated-inventory.md) |
+| Run read-only SSH or WinRM software inventory | [authenticated inventory](authenticated-inventory.md) · on Windows, [VulnaAgent](agent.md) collects locally with no stored credential |
+| Inventory the software on a Windows PC or laptop | [VulnaAgent](agent.md) · [support matrix](support-matrix.md) |
 | Set remediation SLAs or synchronize tickets | [SLA and ticketing](sla-ticketing.md) |
 | Import passive inventory, reconcile assets, or build scheduled reports | [inventory intelligence](passive-inventory.md) |
 | Inspect scheduler/worker tasks and dead letters | [durable tasks](background-tasks.md) |
@@ -110,6 +137,7 @@ roles, grants, and site assignments.
 ## Reference
 
 - [Architecture](architecture.md) · [Threat model](threat-model.md)
+- [VulnaAgent](agent.md) · [VulnaAgent test run on a Windows VM](agent-test-run.md)
 - [Security review checklist](security-review-checklist.md)
 - [Capability status](capabilities.md)
 - [Migration notes](migration-notes.md)

@@ -45,6 +45,11 @@ Every release includes:
 
 - Signed binaries (`vulna`, `vulnascout`, and `vulnarelay`) for
   `linux/amd64` and `linux/arm64`.
+- **Not yet shipped:** `vulnaagent` and `vulnatray` for `windows/amd64` and
+  `windows/arm64`, and the VulnaAgent MSI. The binaries cross-compile today
+  (`make agent-build-all`, `make tray-build-all`) and are compile-checked in CI,
+  but neither they nor the MSI are produced by the release scripts, so no release
+  currently carries them. See below.
 - A signed `VERSION` asset containing the release's `vX.Y.Z` tag. Scout and
   Relay bootstraps use this to resolve the `latest` channel without inventing a
   `vlatest` tag or trusting an unsigned binary name.
@@ -86,6 +91,30 @@ VULNA_RELEASE_KEY=release_ed25519.pem deploy/release/sign.sh dist/
 
 The hosted installers carry only the **public** key. Run `sign.sh` last so the
 final manifest covers every binary, bundle, SBOM, and installer file.
+
+### Windows artifacts are not yet in the pipeline
+
+`build-release-artifacts.sh` builds `linux/amd64` and `linux/arm64` only, and no
+release script invokes WiX or `signtool`. **Nothing here builds or signs the
+MSI.** Do not describe a release as including Windows artifacts until that
+changes.
+
+Wiring it up needs, at minimum:
+
+1. A **Windows runner**. The MSI can only be built on Windows with the WiX
+   toolset; that is the reason it is absent, not an oversight.
+2. Windows binaries built and staged into `dist/` alongside the Linux ones
+   (`make agent-build-all`, `make tray-build-all`), then the MSI built from them
+   with `scout/packaging/windows/build.ps1`.
+3. An **Authenticode** signing step over `vulnaagent.exe`, `vulnatray.exe`, and
+   the MSI, using `signtool` and a code-signing certificate. This is separate
+   from the Ed25519 release key and cannot be substituted for it: Windows checks
+   Authenticode, and a `SHA256SUMS` entry is not something SmartScreen or an
+   endpoint can act on.
+4. `sign.sh` run last, as always, so the Ed25519 manifest covers the *signed*
+   MSI rather than an intermediate one.
+5. Release qualification extended to cover a Windows install: enroll, report
+   inventory, upgrade, and uninstall on a real image.
 
 The dashboard may generate `/releases/latest/download/...` commands when
 `VULNA_VERSION=latest`. Those commands work only after at least one signed

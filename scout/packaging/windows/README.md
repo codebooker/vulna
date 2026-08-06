@@ -56,14 +56,14 @@ a share and reused across a fleet.
 
 ```powershell
 msiexec /i VulnaAgent-0.1.0-amd64.msi /qn `
-  SERVER_URL=https://vulna.example.com `
+  SERVER_URL=https://vulna.example.com:8443 `
   ENROLL_TOKEN=vscout_...
 ```
 
 ### Double-click
 
 Running the MSI directly asks for two things: the address of VulnaDash
-(`10.1.1.143` or `vulna.example.com` — HTTPS is assumed) and the site code this PC
+(`10.1.1.143:8443` or `vulna.example.com:8443` — HTTPS is assumed) and the site code this PC
 belongs to. Neither is a secret. The installer submits a request to join and
 finishes; the PC then appears in VulnaDash awaiting approval.
 
@@ -98,7 +98,7 @@ Enrolment can also still be driven by hand, which is the right choice when the
 software is deployed separately from the decision to admit the machine:
 
 ```powershell
-& "C:\Program Files\Vulna\Agent\vulnaagent.exe" request -server https://vulna.example.com -site HQ
+& "C:\Program Files\Vulna\Agent\vulnaagent.exe" request -server https://vulna.example.com:8443 -site HQ
 ```
 
 Mint the token in VulnaDash as **kind: agent**, with a lifetime and reuse cap that
@@ -110,7 +110,7 @@ clock, is what ends an unlimited token's life.
 which is the right choice when enrollment is driven separately:
 
 ```powershell
-& "C:\Program Files\Vulna\Agent\vulnaagent.exe" enroll -server https://vulna.example.com
+& "C:\Program Files\Vulna\Agent\vulnaagent.exe" enroll -server https://vulna.example.com:8443
 # reads the token from VULNAAGENT_ENROLL_TOKEN
 ```
 

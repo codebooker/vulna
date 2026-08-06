@@ -9,6 +9,7 @@ import (
 
 	"github.com/codebooker/vulna/scout/internal/scanners"
 	"github.com/codebooker/vulna/scout/internal/scanners/windows_inventory"
+	"github.com/codebooker/vulna/scout/internal/storage"
 )
 
 func TestExecuteReportsVersion(t *testing.T) {
@@ -214,5 +215,30 @@ func TestNormalizeServerURLAssumesHTTPSAndNothingElse(t *testing.T) {
 		if got := NormalizeServerURL(input); got != want {
 			t.Errorf("NormalizeServerURL(%q) = %q, want %q", input, got, want)
 		}
+	}
+}
+
+func TestStatusShowsAPendingVerificationCode(t *testing.T) {
+	dir := t.TempDir()
+	store, err := storage.New(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SavePending(storage.Pending{
+		RequestID:        "req-1",
+		VerificationCode: "96BC-4F3E",
+		ServerURL:        "https://vulna.example.com:8443",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errOut bytes.Buffer
+	if code := runStatus([]string{"-state-dir", dir}, &out, &errOut); code != 0 {
+		t.Fatalf("status exited %d: %s", code, errOut.String())
+	}
+	// On a server with nobody logged in there is no tray, so this is the only
+	// way to read the code an administrator has to match.
+	if !strings.Contains(out.String(), "96BC-4F3E") {
+		t.Errorf("status did not report the pending code: %q", out.String())
 	}
 }

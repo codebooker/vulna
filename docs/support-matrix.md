@@ -17,6 +17,9 @@ This host matrix applies to the central appliance and Linux endpoint tooling.
 The signed Scout and Relay release artifacts target Linux `amd64` and `arm64`.
 There is no native Windows or macOS Scout/Relay service installer, and there is
 no plan for one: a Scout assesses a network, and that role is served from Linux.
+That statement is about the Scout and Relay roles only. VulnaAgent below *is* a
+native Windows service, but it is a different role — it inventories a single host
+and cannot assess a network, so it does not make Windows a Scout platform.
 
 macOS and other platforms remain usable as browser clients and scan targets.
 
@@ -45,6 +48,13 @@ Windows software inventory can be collected two ways:
 Neither is required for the other. An asset reconciles to a single record whichever
 source reports it.
 
+VulnaAgent additionally collects **kernel-mode drivers**, in the same pass and
+correlated against CVEs alongside the software inventory. A signed but vulnerable
+driver is a standard route to kernel-mode code and has no uninstall entry, so it is
+invisible to a software inventory; they are enumerated from the service registry,
+which is where Windows itself records them. The WinRM path does not collect
+drivers.
+
 > Installed-update (KB) collection is not implemented yet. The agent reports the
 > OS build and update build revision, which is what distinguishes a patched
 > release from an unpatched one; per-KB reporting will land with MSRC advisory
@@ -57,7 +67,8 @@ source reports it.
 
 ## Architectures
 
-`amd64` and `arm64`. Official Scout and installer builds ship for both.
+`amd64` and `arm64`. Official Scout and installer builds ship for both, as does
+the VulnaAgent MSI — though the Windows Server rows above are `amd64` only.
 
 ## Single-host resource tiers
 
@@ -76,6 +87,8 @@ Current Firefox (+ESR), Chrome/Chromium, Safari, and Edge.
 ## Compatibility
 
 - A VulnaScout must be within **one minor version** of VulnaDash.
+- A VulnaAgent must be within **one minor version** of VulnaDash, the same rule as
+  a Scout. It is a probe kind, not a separate product, and shares the probe API.
 - Signed job/policy formats are versioned; a Scout verifies before running.
 - VulnaRelay currently accepts IPv4 site scopes. Its host needs WireGuard,
   `iproute2`, `iptables`, IP forwarding, and root-managed network capabilities.

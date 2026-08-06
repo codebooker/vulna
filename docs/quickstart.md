@@ -80,10 +80,38 @@ Other advanced paths:
   [networking](networking.md).
 - **Run on constrained or offline hardware**: [low-resource](low-resource.md).
 
+## Assess a Windows PC or laptop
+
+A VulnaAgent is not another location. It is one machine assessed from the inside.
+Install it when a host firewall makes a network scan of that machine find nothing,
+or when the machine is not on the network at scan time — a roaming laptop is the
+usual case. The agent inventories its own host's software, drivers, and OS build
+and uploads them for CVE correlation. It holds no network scope and runs no
+scanner, so it cannot assess anything else.
+
+For unattended or mass deployment, pass the address and a token to the installer:
+
+```powershell
+msiexec /i VulnaAgent-<ver>-amd64.msi /qn `
+  SERVER_URL=https://vulna.example.com:8443 ENROLL_TOKEN=replace-with-the-shown-token
+```
+
+Endpoints connect outbound to the mTLS listener on port **8443**, not 443.
+
+For a single machine, run the installer interactively instead. It asks for the
+VulnaDash address and a site code, submits the request, and finishes without
+waiting. The PC then appears in VulnaDash awaiting approval, and the tray shows a
+verification code such as `96BC-4F3E`. An administrator matches that code and
+approves; the agent finishes on its own. Approving needs the `scouts.manage`
+permission and step-up authentication. Interactive enrollment stays off until an
+administrator enables `allow_open_enrollment` on the site.
+
+Windows platforms are pre-release. See [VulnaAgent](agent.md).
+
 ## What to read next
 
 - [Terminology](terminology.md) — scanner and vulnerability language in plain English.
-- [Endpoint deployment](deployment.md) · [VulnaRelay](relay.md)
+- [Endpoint deployment](deployment.md) · [VulnaRelay](relay.md) · [VulnaAgent](agent.md)
 - [Authenticated inventory](authenticated-inventory.md) · [Inventory intelligence](passive-inventory.md)
 - [Updates and rollback](updates.md) · [Backup and restore](backups.md)
 - [Maintenance](maintenance.md) · [Troubleshooting](troubleshooting.md)

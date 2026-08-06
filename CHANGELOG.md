@@ -7,6 +7,94 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — VulnaAgent for Windows endpoints (pre-release)
+
+- A new endpoint kind, **VulnaAgent**, inventories the machine it is installed on
+  rather than a network. A host with its firewall closed answers nothing to a
+  network scan while still running a vulnerable browser, an unpatched driver, or a
+  missing cumulative update; the agent reports what is actually installed. It
+  complements network assessment and does not replace it: it knows what is
+  installed, not what is exposed.
+- Collection covers installed software from the machine-wide uninstall keys in
+  both registry views, per-user installs across loaded user hives, kernel-mode
+  drivers with versions read from each binary's version resource, and the full
+  four-component operating-system build. Package architecture is read from the PE
+  header rather than inferred from the registry view it was found in.
+- An agent is self-scoped by construction. Its signed policy carries
+  `target_mode: "self"` and zero CIDRs, its only permitted target is its own
+  loopback, and VulnaDash refuses to create a network scan job for an agent-kind
+  endpoint at all. The endpoint kind is fixed by the enrolling administrator and
+  is never chosen by the endpoint. The agent launches no child processes and ships
+  no scanner.
+- The agent runs as a Windows service with a separate tray companion. The split is
+  required rather than preferred: a LocalSystem service runs in session 0 and
+  cannot draw a tray icon. The companion only reads a status file the service
+  publishes — it holds no credential and has no channel back.
+- One MSI installs both programs and serves both deployment paths.
+- Windows platform support is **pre-release**. The MSI has not yet been built,
+  which requires Windows and the WiX toolset.
+
+### Added — enrollment without a token, approved in VulnaDash
+
+- A machine with no token can now ask to enrol, and an administrator approves it
+  afterwards. This is the path for someone double-clicking an installer, where
+  nobody is present to supply a token and prompting for one would mean pasting an
+  enrolment secret into a dialog that writes its properties to a log.
+- What an administrator approves is a **key**, not a name. The verification code
+  shown on the endpoint and in VulnaDash is derived from the public key inside the
+  machine's certificate request, and the issued certificate binds that same key.
+  Matching the code confirms the request came from the machine in front of you.
+  An impostor claiming a legitimate hostname cannot present its key, and so cannot
+  show its code — which is why the queue displays a self-reported hostname as a
+  hint and never as evidence.
+- Nothing is issued before approval, which is what makes accepting the submission
+  from an unauthenticated caller reasonable. Denying discards the key material.
+- Off unless deliberately enabled: a site accepts requests only once
+  `allow_open_enrollment` is set on it. Pending requests are capped per site,
+  because a queue anyone can flood is one an administrator stops reading. Requests
+  expire on read, so a lapsed request stops being approvable immediately. A wrong
+  site code and a closed site are answered identically, so sites cannot be
+  enumerated. Approving requires `scouts.manage` and step-up authentication;
+  denying requires the permission alone, since a denial issues nothing.
+- The installer asks and exits; the service completes the wait in the background,
+  across reboots. An install that blocked until somebody in another room clicked
+  Approve would read as a hung installer, and a machine powered off during the
+  decision would never collect its answer.
+- The installer accepts a bare address — `10.1.1.143` becomes
+  `https://10.1.1.143`. Only HTTPS is ever assumed; plaintext must be typed
+  explicitly, because guessing it would put an enrolment request in the clear.
+- Unattended deployment is unchanged. `msiexec /qn` with `SERVER_URL` and
+  `ENROLL_TOKEN` skips the wizard and the approval queue, which is correct at
+  fleet scale: an administrator asked to approve several hundred machines
+  individually would approve them all without looking.
+
+### Added — enrolment tokens for fleet deployment
+
+- Tokens now carry a lifetime of `15m`, `8h`, or `unlimited`, and a reuse cap that
+  may itself be unlimited, so one token can enrol a fleet. Tokens can be revoked
+  before either bound is reached; for an unlimited token, revocation is the bound
+  rather than the clock.
+- Endpoints enrolled by a reusable token are named from their reported hostname so
+  a fleet does not arrive sharing one name. The hostname is display metadata only
+  and no authorization decision derives from it.
+
+### Fixed — CVE correlation against collected inventory
+
+- Software vendors are now grounded in the CVE data itself rather than parsed from
+  a publisher string. A vendor derived from "Igor Pavlov" does not match the CPE
+  vendor `7-zip`, and using it as a filter silently produced zero findings for
+  correctly-inventoried software.
+- Findings for software that is no longer installed are now resolved. Inventory is
+  a census rather than a stream of events, so anything absent from the current
+  report is treated as removed instead of remaining open indefinitely.
+- Operating-system correlation requires a full four-component build. A
+  three-component build satisfies every version range in every Windows CVE, which
+  would flood a host with meaningless findings.
+- Intelligence synchronization now walks a modification window with paging instead
+  of fetching a single unfiltered page, which had been returning the oldest
+  records in the feed. Correlation had therefore never run against current CVE
+  data.
+
 ### Fixed — scan duration and discovery performance
 
 - Standard and Deep Safe scans now receive a preset- and scanner-aware signed

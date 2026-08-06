@@ -10,6 +10,14 @@ supports a dry run, and uninstalls without deleting your data.
 > VulnaDash plus an auto-enrolled, **scope-gated** local Scout. See
 > [ADR 0018](../adr/0018-installer-and-preflight.md) for the design.
 
+This page covers the appliance — the host that runs VulnaDash. Installing on the
+**endpoints you want inventoried** is a separate job with its own package:
+Windows endpoints run VulnaAgent, delivered by an MSI, and enroll outbound to the
+`:8443` mTLS listener. Start with [agent](../agent.md) for what it does and
+[`scout/packaging/windows/README.md`](../../scout/packaging/windows/README.md)
+for building, deploying, and uninstalling the package. Windows support is
+pre-release; see [capabilities](../capabilities.md).
+
 ## Option A — Verified bootstrap (recommended)
 
 The bootstrap script downloads a **pinned** release of the CLI, verifies its

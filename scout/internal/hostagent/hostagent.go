@@ -376,6 +376,16 @@ func runStatus(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	if !store.IsEnrolled() {
+		// A machine waiting on approval is not enrolled, but saying only that
+		// hides the one thing anyone needs from it. The tray shows this code, and
+		// on a server with nobody logged in there is no tray to look at.
+		if pending, ok, pendErr := store.LoadPending(); pendErr == nil && ok {
+			fmt.Fprintf(stdout, "vulnaagent: awaiting approval; verification code %s\n",
+				pending.VerificationCode)
+			fmt.Fprintf(stdout, "vulnaagent: approve this machine in VulnaDash at %s\n",
+				pending.ServerURL)
+			return 0
+		}
 		fmt.Fprintln(stdout, "vulnaagent: not enrolled")
 		return 0
 	}
