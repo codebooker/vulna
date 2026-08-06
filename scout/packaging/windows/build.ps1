@@ -50,7 +50,12 @@ try {
     $env:GOARCH = $Architecture
     # -s -w drops the symbol table and DWARF: smaller binary, and nothing an
     # endpoint needs at runtime.
-    & go build -trimpath -ldflags "-s -w -X github.com/codebooker/vulna/scout/internal/buildinfo.Version=$Version" -o $binaryPath ./cmd/vulnaagent
+    $commit = (& git rev-parse --short HEAD 2>$null); if (-not $commit) { $commit = 'unknown' }
+    $built = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+    $info = 'github.com/codebooker/vulna/scout/internal/buildinfo'
+    # The commit is stamped so a deployed agent can be identified from the tray and
+    # from VulnaDash, rather than every build reporting the same version string.
+    & go build -trimpath -ldflags "-s -w -X $info.Version=$Version -X $info.Commit=$commit -X $info.Date=$built" -o $binaryPath ./cmd/vulnaagent
     if ($LASTEXITCODE -ne 0) { throw "go build failed with exit code $LASTEXITCODE" }
 }
 finally {

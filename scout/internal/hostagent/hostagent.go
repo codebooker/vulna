@@ -57,7 +57,7 @@ func Execute(args []string, stdout, stderr io.Writer) int {
 	}
 	switch args[0] {
 	case "version":
-		fmt.Fprintf(stdout, "vulnaagent %s\n", buildinfo.Version)
+		fmt.Fprintf(stdout, "vulnaagent %s\n", buildinfo.String())
 		return 0
 	case "enroll":
 		return runEnroll(args[1:], stdout, stderr)
@@ -356,7 +356,7 @@ func Serve(ctx context.Context, cfg config.Config, stdout, stderr io.Writer) int
 		}
 	}
 
-	return loop(ctx, host, client, cfg, store, stdout, stderr)
+	return loop(ctx, host, client, cfg, store, state.ProbeID, stdout, stderr)
 }
 
 func loop(
@@ -365,6 +365,7 @@ func loop(
 	client *api.Client,
 	cfg config.Config,
 	store *storage.Store,
+	probeID string,
 	stdout, stderr io.Writer,
 ) int {
 	interval := time.Duration(cfg.HeartbeatIntervalSeconds) * time.Second
@@ -373,6 +374,7 @@ func loop(
 	var pendingResult *executor.Result
 	finalizeRetryDelay := time.Second
 	var nextFinalizeAttempt time.Time
+	status := Status{ProbeID: probeID, ServerURL: cfg.ServerURL}
 
 	for {
 		if stopped, reason := store.IsStopped(); stopped {
@@ -391,6 +393,21 @@ func loop(
 		hb.Health["queue_backlog_bytes"] = backlogBytes
 
 		resp, err := client.Heartbeat(ctx, hb)
+		status.Connected = err == nil
+		status.LastError = ""
+		if err != nil {
+			status.LastError = err.Error()
+		} else {
+			status.LastHeartbeatAt = time.Now().UTC().Format(time.RFC3339)
+			status.AwaitingApproval = false
+		}
+		status.PendingUploads = backlog
+		if writeErr := WriteStatus(cfg.StateDir, status); writeErr != nil {
+			// Losing the status file costs the tray its display, not the agent its
+			// function, so it must never interrupt reporting.
+			fmt.Fprintf(stderr, "vulnaagent: status not published: %v\n", writeErr)
+		}
+
 		switch {
 		case err == nil:
 			if resp.HeartbeatIntervalSeconds > 0 {
@@ -456,6 +473,7 @@ func loop(
 					pendingResult = nil
 					finalizeRetryDelay = time.Second
 					nextFinalizeAttempt = time.Time{}
+					status.LastReportAt = time.Now().UTC().Format(time.RFC3339)
 				}
 			}
 		}
@@ -477,7 +495,7 @@ func loop(
 
 func buildHeartbeat() api.HeartbeatRequest {
 	return api.HeartbeatRequest{
-		AgentVersion:    buildinfo.Version,
+		AgentVersion:    buildinfo.Identity(),
 		Hostname:        reportedHostname(),
 		OperatingSystem: runtime.GOOS,
 		Architecture:    runtime.GOARCH,
