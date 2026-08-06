@@ -8,6 +8,7 @@ package storage
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -20,6 +21,7 @@ const (
 	stateFile         = "state.json"
 	policyFile        = "policy.json"
 	credentialKeyFile = "credential_encryption.key"
+	pendingFile       = "pending_enrollment.json"
 	stopFile          = "stop.flag"
 	diagnosticsFile   = "last-reset-diagnostics.json"
 )
@@ -32,6 +34,20 @@ type State struct {
 	EnrolledAt       string `json:"enrolled_at"`
 	ServerURL        string `json:"server_url"`
 	SigningPublicKey string `json:"signing_public_key,omitempty"`
+}
+
+// Pending is an interactive enrolment request awaiting an administrator's
+// decision. It is persisted so that a restart mid-wait resumes the same request
+// rather than abandoning it: a new request would mean a new key, a new
+// verification code, and a stale entry left in the approval queue for somebody
+// to puzzle over.
+type Pending struct {
+	RequestID        string `json:"request_id"`
+	VerificationCode string `json:"verification_code"`
+	ServerURL        string `json:"server_url"`
+	SiteCode         string `json:"site_code"`
+	ExpiresAt        string `json:"expires_at"`
+	RequestedAt      string `json:"requested_at"`
 }
 
 // Store manages on-disk VulnaScout state under a base directory.
@@ -83,6 +99,12 @@ func (s *Store) SaveKey(pemBytes []byte) error {
 	return writeFile(s.path(keyFile), pemBytes, 0o600)
 }
 
+// LoadKey reads the client private key, needed when a key generated for a
+// pending enrolment request must outlive the process that created it.
+func (s *Store) LoadKey() ([]byte, error) {
+	return os.ReadFile(s.path(keyFile))
+}
+
 // SaveCert writes the issued client certificate.
 func (s *Store) SaveCert(pemBytes []byte) error {
 	return writeFile(s.path(certFile), pemBytes, 0o644)
@@ -113,6 +135,39 @@ func (s *Store) LoadState() (State, error) {
 		return st, fmt.Errorf("parse state: %w", err)
 	}
 	return st, nil
+}
+
+// SavePending records a submitted enrolment request.
+func (s *Store) SavePending(p Pending) error {
+	data, err := json.MarshalIndent(p, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal pending enrolment: %w", err)
+	}
+	return writeFile(s.path(pendingFile), data, 0o600)
+}
+
+// LoadPending reads a previously submitted enrolment request, if any.
+func (s *Store) LoadPending() (Pending, bool, error) {
+	var p Pending
+	data, err := os.ReadFile(s.path(pendingFile))
+	if errors.Is(err, os.ErrNotExist) {
+		return p, false, nil
+	}
+	if err != nil {
+		return p, false, err
+	}
+	if err := json.Unmarshal(data, &p); err != nil {
+		return p, false, fmt.Errorf("parse pending enrolment: %w", err)
+	}
+	return p, p.RequestID != "", nil
+}
+
+// ClearPending forgets a request that has been decided, one way or the other.
+func (s *Store) ClearPending() error {
+	if err := os.Remove(s.path(pendingFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 // SavePolicy persists the raw signed local-policy document.

@@ -152,7 +152,22 @@ func EnrollAs(
 		return state, fmt.Errorf("enrollment response missing certificate or probe id")
 	}
 
-	// Persist the locally-generated key alongside the issued certificate and CA.
+	return persist(store, keyPEM, credentialPrivateKey.Bytes(), er, serverURL)
+}
+
+// persist writes the issued material and the resulting state to disk.
+//
+// Shared by both enrolment paths: whether an administrator authorized the install
+// in advance with a token or approved it afterwards, what lands on disk is the
+// same, and it should not be able to drift between the two.
+func persist(
+	store *storage.Store,
+	keyPEM, credentialKey []byte,
+	er enrollResponse,
+	serverURL string,
+) (storage.State, error) {
+	var state storage.State
+	// The locally-generated key, alongside the issued certificate and CA.
 	if err := store.SaveKey(keyPEM); err != nil {
 		return state, err
 	}
@@ -162,8 +177,10 @@ func EnrollAs(
 	if err := store.SaveCA([]byte(er.CACertificatePEM)); err != nil {
 		return state, err
 	}
-	if err := store.SaveCredentialKey(credentialPrivateKey.Bytes()); err != nil {
-		return state, err
+	if credentialKey != nil {
+		if err := store.SaveCredentialKey(credentialKey); err != nil {
+			return state, err
+		}
 	}
 
 	state = storage.State{

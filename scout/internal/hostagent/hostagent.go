@@ -61,6 +61,8 @@ func Execute(args []string, stdout, stderr io.Writer) int {
 		return 0
 	case "enroll":
 		return runEnroll(args[1:], stdout, stderr)
+	case "request":
+		return runRequest(args[1:], stdout, stderr)
 	case "run":
 		return runRun(args[1:], stdout, stderr)
 	case "status":
@@ -82,7 +84,8 @@ func Execute(args []string, stdout, stderr io.Writer) int {
 func usage(w io.Writer) {
 	fmt.Fprintln(
 		w,
-		"usage: vulnaagent <enroll|run|status|install-service|uninstall-service|version> [flags]",
+		"usage: vulnaagent "+
+			"<enroll|request|run|status|install-service|uninstall-service|version> [flags]",
 	)
 }
 
@@ -241,6 +244,99 @@ func runEnroll(args []string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintf(stdout, "vulnaagent: enrolled as %s\n", state.ProbeID)
 	fmt.Fprintln(stdout, "vulnaagent: awaiting administrator approval; no host is assessed until then")
+	return 0
+}
+
+// runRequest asks an administrator to admit this machine, then waits.
+//
+// The counterpart to runEnroll. A token says an administrator authorized this
+// install before it happened, which nobody is present to supply when a person
+// double-clicks an installer. Here the machine asks instead, prints a code, and
+// blocks until somebody in VulnaDash decides.
+//
+// The code is what makes the wait meaningful. It is derived from the public key
+// this machine just generated, so matching it against the entry in VulnaDash
+// confirms which key is about to be certified. A request that arrives from
+// somewhere else — however convincingly it names itself — shows a different code.
+func runRequest(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("request", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	server := fs.String("server", "", "VulnaDash base URL")
+	site := fs.String("site", "", "site code, as shown in VulnaDash")
+	stateDir := fs.String("state-dir", "", "directory for agent state")
+	serverCA := fs.String("server-ca", "", "PEM CA bundle used to verify VulnaDash")
+	wait := fs.Bool("wait", true, "wait for the decision instead of returning after asking")
+	pollInterval := fs.Duration("poll-interval", enrollment.DefaultPollInterval, "how often to check")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	cfg := loadConfig(*server, *stateDir, *serverCA)
+	if cfg.ServerURL == "" {
+		fmt.Fprintln(stderr, "vulnaagent: a server URL is required")
+		return 2
+	}
+	siteCode := strings.TrimSpace(*site)
+	if siteCode == "" {
+		siteCode = strings.TrimSpace(os.Getenv("VULNAAGENT_SITE_CODE"))
+	}
+	if siteCode == "" {
+		fmt.Fprintln(stderr, "vulnaagent: a site code is required")
+		return 2
+	}
+
+	store, err := storage.New(cfg.StateDir)
+	if err != nil {
+		fmt.Fprintf(stderr, "vulnaagent: %v\n", err)
+		return 1
+	}
+	if store.IsEnrolled() {
+		fmt.Fprintln(stderr, "vulnaagent: already enrolled; reset before enrolling again")
+		return 1
+	}
+	httpClient, err := api.NewEnrollHTTPClient(cfg.ServerCAPath, cfg.InsecureSkipVerify)
+	if err != nil {
+		fmt.Fprintf(stderr, "vulnaagent: %v\n", err)
+		return 1
+	}
+
+	// A request already on file is resumed rather than replaced. Asking again
+	// would mean a new key, a new code on this screen, and a stale entry left in
+	// the queue that no longer matches anything.
+	pending, resumed, err := store.LoadPending()
+	if err != nil {
+		fmt.Fprintf(stderr, "vulnaagent: %v\n", err)
+		return 1
+	}
+	ctx := context.Background()
+	if !resumed || pending.ServerURL != strings.TrimRight(cfg.ServerURL, "/") {
+		submitCtx, cancel := context.WithTimeout(ctx, time.Minute)
+		pending, err = enrollment.Request(
+			submitCtx, httpClient, cfg.ServerURL, siteCode, reportedHostname(), store,
+		)
+		cancel()
+		if err != nil {
+			fmt.Fprintf(stderr, "vulnaagent: enrolment request failed: %v\n", err)
+			return 1
+		}
+	}
+
+	fmt.Fprintf(stdout, "\n  Verification code: %s\n\n", pending.VerificationCode)
+	fmt.Fprintln(stdout, "  Approve this machine in VulnaDash, matching that code.")
+	if !*wait {
+		return 0
+	}
+	fmt.Fprintln(stdout, "  Waiting for approval...")
+
+	state, err := enrollment.AwaitApproval(
+		ctx, httpClient, pending, store, *pollInterval,
+		func(status string) { fmt.Fprintf(stdout, "  %s\n", status) },
+	)
+	if err != nil {
+		fmt.Fprintf(stderr, "vulnaagent: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "vulnaagent: approved and enrolled as %s\n", state.ProbeID)
 	return 0
 }
 
