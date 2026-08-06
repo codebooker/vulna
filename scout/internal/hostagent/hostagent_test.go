@@ -196,3 +196,23 @@ func TestUsageListsEveryCommandExecuteAccepts(t *testing.T) {
 		}
 	}
 }
+
+func TestNormalizeServerURLAssumesHTTPSAndNothingElse(t *testing.T) {
+	cases := map[string]string{
+		// What someone actually types into an installer dialog.
+		"10.1.1.143":                "https://10.1.1.143",
+		"10.1.1.143:8443":           "https://10.1.1.143:8443",
+		"vulna.example.com":         "https://vulna.example.com",
+		" vulna.example.com/ ":      "https://vulna.example.com",
+		"https://vulna.example.com": "https://vulna.example.com",
+		// Plaintext is never assumed, only honored when asked for explicitly:
+		// guessing it would put an enrolment request on the wire in the clear.
+		"http://10.1.1.143": "http://10.1.1.143",
+		"":                  "",
+	}
+	for input, want := range cases {
+		if got := NormalizeServerURL(input); got != want {
+			t.Errorf("NormalizeServerURL(%q) = %q, want %q", input, got, want)
+		}
+	}
+}

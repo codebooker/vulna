@@ -3,8 +3,9 @@
 Builds the MSI that installs VulnaAgent as a Windows service.
 
 > **Status:** the Go binary cross-compiles and is verified in CI on every commit.
-> The MSI itself is built only on Windows with the WiX toolset, so the `.wxs` in
-> this directory has not been exercised on a non-Windows developer machine. Treat a
+> The MSI itself is built only on Windows with the WiX toolset, so nothing in this
+> directory has been exercised on a non-Windows developer machine — including the
+> `VulnaDashDlg` wizard page, whose control layout has never been rendered. Treat a
 > first MSI build as unverified until it has installed, enrolled, reported
 > inventory, and uninstalled cleanly on a real image.
 
@@ -61,20 +62,44 @@ msiexec /i VulnaAgent-0.1.0-amd64.msi /qn `
 
 ### Double-click
 
-Running the MSI directly shows a short wizard and installs the software, but
-leaves the endpoint **unenrolled** — a package cannot know which VulnaDash it
-belongs to. The tray will show "not running" until enrolment completes:
+Running the MSI directly asks for two things: the address of VulnaDash
+(`10.1.1.143` or `vulna.example.com` — HTTPS is assumed) and the site code this PC
+belongs to. Neither is a secret. The installer submits a request to join and
+finishes; the PC then appears in VulnaDash awaiting approval.
 
-```powershell
-$env:VULNAAGENT_ENROLL_TOKEN = 'vscout_...'
-& "C:\Program Files\Vulna\Agent\vulnaagent.exe" enroll -server https://vulna.example.com
-Start-Service VulnaAgent
+**The installer does not wait for that approval**, and should not. Blocking a
+progress bar until somebody in another room opens a browser would look like a
+hang, and a machine shut down mid-decision would never learn the answer. The
+service does the waiting instead, and picks it up again across reboots.
+
+While it waits, the Vulna icon in the notification area shows a verification code:
+
+```
+Status: awaiting approval
+Verification code: 7425-139A
+Approve this PC in VulnaDash to finish setup.
 ```
 
-This is deliberate rather than a gap. Prompting for a server and a token in an
-installer dialog would mean an operator pasting an enrolment secret into a UI that
-logs its properties, and it would not help the deployment case that actually
-matters — hundreds of machines, unattended.
+Read that code to whoever administers VulnaDash. They approve the matching entry
+under **Appliances → Add an endpoint → Awaiting approval**, and the agent finishes
+setup on its own within a few seconds.
+
+That code is the security of this path, not decoration. It is derived from the
+public key this PC generated locally, and it is that key the issued certificate
+binds. An administrator who matches it knows *which key* they are certifying.
+Someone else submitting a request that names itself `FINANCE-PC-04` cannot produce
+the same code, because they cannot produce the same key — which is exactly why the
+hostname shown next to it is treated as a hint and never as evidence.
+
+Open enrolment is off until a site turns it on (`allow_open_enrollment`), so this
+path does not exist on a site that has not asked for it.
+
+Enrolment can also still be driven by hand, which is the right choice when the
+software is deployed separately from the decision to admit the machine:
+
+```powershell
+& "C:\Program Files\Vulna\Agent\vulnaagent.exe" request -server https://vulna.example.com -site HQ
+```
 
 Mint the token in VulnaDash as **kind: agent**, with a lifetime and reuse cap that
 match the rollout — `8h` with a cap for a scheduled push, or `unlimited` and
@@ -100,7 +125,7 @@ only local inventory of its own host.
 | `%ProgramFiles%\Vulna\Agent\vulnaagent.exe` | the agent service |
 | `%ProgramFiles%\Vulna\Agent\vulnatray.exe` | the tray companion |
 | `%ProgramFiles%\Vulna\Agent\vulna.ico` | the Vulna mark, used by the tray and Add/Remove Programs |
-| `%ProgramData%\Vulna\agent\` | enrollment material, cached policy, result queue, `status.json` |
+| `%ProgramData%\Vulna\agent\` | enrollment material, cached policy, result queue, `status.json`, any pending request |
 | Service `VulnaAgent` | LocalSystem, automatic start, restart-on-failure |
 | `HKLM\...\CurrentVersion\Run` → `VulnaAgentTray` | starts the tray for each user at logon |
 
@@ -125,7 +150,11 @@ machine is being decommissioned.
 
 ## Group Policy / Intune
 
-The MSI is a per-machine package with no UI, so it deploys as-is. Pass `SERVER_URL`
-and `ENROLL_TOKEN` as MSI properties in the deployment profile. Because a fleet
+The MSI is a per-machine package, and `/qn` skips the wizard entirely, so it
+deploys as-is. Pass `SERVER_URL` and `ENROLL_TOKEN` as MSI properties in the
+deployment profile. A token short-circuits the approval queue — which is the point
+at fleet scale, where an administrator approving several hundred machines
+individually would approve them all without looking, and the queue would be worse
+than useless. Because a fleet
 rollout means one token redeemed many times, use a reusable agent-kind token and
 revoke it once the deployment reports complete.

@@ -156,7 +156,29 @@ func loadConfig(server, stateDir, serverCA string) config.Config {
 	if serverCA != "" {
 		cfg.ServerCAPath = serverCA
 	}
+	cfg.ServerURL = NormalizeServerURL(cfg.ServerURL)
 	return cfg
+}
+
+// NormalizeServerURL turns what a person types into a URL.
+//
+// The installer dialog asks for the address of VulnaDash, and what someone types
+// there is "10.1.1.143" or "vulna.example.com" — not a URL with a scheme. Failing
+// on that would be pedantry: the address is unambiguous, and only the punctuation
+// is missing.
+//
+// The assumed scheme is https and nothing else. Guessing http would silently send
+// an enrolment request in the clear, so an endpoint that wants plaintext has to
+// say so by typing it.
+func NormalizeServerURL(value string) string {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.Contains(trimmed, "://") {
+		return strings.TrimRight(trimmed, "/")
+	}
+	return "https://" + strings.TrimRight(trimmed, "/")
 }
 
 // reportedHostname is what the orchestrator uses to name this probe when one

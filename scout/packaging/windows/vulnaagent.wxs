@@ -8,10 +8,16 @@
     the OS build state requires it. That privilege is also why the agent runs no
     child processes and accepts no target but its own host — see the endpoint's
     signed-policy enforcement.
-  * One package serves both install paths. Double-clicking it installs the
-    software and leaves the endpoint unenrolled, because a package cannot know
-    which VulnaDash it belongs to; msiexec with SERVER_URL and ENROLL_TOKEN
+  * One package serves both install paths. msiexec with SERVER_URL and ENROLL_TOKEN
     installs and enrols in one step, which is the mass-deployment path.
+    Double-clicking asks for the VulnaDash address and a site code instead, and
+    the endpoint enrols by requesting approval rather than by presenting a token —
+    nobody standing at a machine should be pasting an enrolment secret into a
+    dialog that writes its properties to a log.
+  * The installer never waits for that approval. It submits the request and
+    finishes; the service completes the wait in the background. An installer that
+    blocked on a person in another room clicking Approve would look hung, and a
+    machine powered off mid-decision would never pick the answer up.
   * Enrollment is therefore optional and driven by properties. The installer never
     bakes a token into the package, so the same MSI is safe to stage on a share.
   * The tray companion is a separate process because a LocalSystem service runs in
@@ -50,6 +56,10 @@
     <!-- Hidden so the token is not written to the installer log. -->
     <Property Id="ENROLL_TOKEN" Hidden="yes" Secure="yes" />
     <Property Id="SERVER_CA" Secure="yes" />
+    <!-- The site an interactively-installed endpoint asks to join, as shown in
+         VulnaDash. Not a secret and not a credential: it selects a queue, and the
+         request still has to be approved by hand. -->
+    <Property Id="SITE_CODE" Secure="yes" />
 
     <!-- Deliberately no launch condition on SERVER_URL. Requiring it would make
          double-clicking the package fail outright, and installing the software
@@ -58,9 +68,66 @@
 
     <!-- A conventional wizard for the double-click path: progress and a finish
          page rather than a package that appears to do nothing. Unattended
-         installs pass /qn and never see it. -->
+         installs pass /qn and never see any of this. -->
     <ui:WixUI Id="WixUI_Minimal" />
     <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtf)" />
+
+    <UI>
+      <!-- One extra page between the licence and the install: where VulnaDash is,
+           and which site this machine belongs to. Both are things the person
+           installing knows; neither is a secret. -->
+      <Dialog Id="VulnaDashDlg" Width="370" Height="270" Title="[ProductName] Setup">
+        <Control Id="Title" Type="Text" X="15" Y="6" Width="340" Height="15"
+                 Transparent="yes" NoPrefix="yes"
+                 Text="{\WixUI_Font_Title}Connect to VulnaDash" />
+        <Control Id="Description" Type="Text" X="25" Y="23" Width="330" Height="30"
+                 Transparent="yes" NoPrefix="yes"
+                 Text="This PC will ask to join. An administrator approves it in VulnaDash before anything is collected." />
+        <Control Id="BannerBitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="44"
+                 TabSkip="no" Text="!(loc.WelcomeDlgBitmap)" />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+
+        <Control Id="ServerLabel" Type="Text" X="25" Y="70" Width="320" Height="12"
+                 NoPrefix="yes" Text="VulnaDash address" />
+        <Control Id="ServerEdit" Type="Edit" X="25" Y="83" Width="320" Height="18"
+                 Property="SERVER_URL" Indirect="no" />
+        <Control Id="ServerHint" Type="Text" X="25" Y="103" Width="320" Height="20"
+                 NoPrefix="yes"
+                 Text="For example 10.1.1.143 or vulna.example.com. HTTPS is assumed." />
+
+        <Control Id="SiteLabel" Type="Text" X="25" Y="130" Width="320" Height="12"
+                 NoPrefix="yes" Text="Site code" />
+        <Control Id="SiteEdit" Type="Edit" X="25" Y="143" Width="320" Height="18"
+                 Property="SITE_CODE" Indirect="no" />
+        <Control Id="SiteHint" Type="Text" X="25" Y="163" Width="320" Height="20"
+                 NoPrefix="yes"
+                 Text="The site this PC belongs to, exactly as shown in VulnaDash." />
+
+        <Control Id="CodeNote" Type="Text" X="25" Y="190" Width="320" Height="30"
+                 NoPrefix="yes"
+                 Text="After setup, the Vulna icon in the notification area shows a verification code. Give that code to your administrator so they can approve this PC." />
+
+        <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17"
+                 Text="!(loc.WixUIBack)">
+          <Publish Event="NewDialog" Value="WelcomeEulaDlg" />
+        </Control>
+        <Control Id="Install" Type="PushButton" X="236" Y="243" Width="56" Height="17"
+                 Default="yes" Text="!(loc.WixUIInstall)">
+          <Publish Event="EndDialog" Value="Return" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17"
+                 Cancel="yes" Text="!(loc.WixUICancel)">
+          <Publish Event="SpawnDialog" Value="CancelDlg" />
+        </Control>
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+      </Dialog>
+
+      <!-- Insert the page ahead of the install. Skipped when a token was supplied
+           on the command line: that install was already authorized in advance and
+           has nothing to ask. -->
+      <Publish Dialog="WelcomeEulaDlg" Control="Install" Event="NewDialog" Value="VulnaDashDlg"
+               Order="10" Condition="NOT Installed AND NOT ENROLL_TOKEN" />
+    </UI>
 
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="Vulna">
@@ -166,6 +233,19 @@
                   Impersonate="no"
                   Return="ignore" />
 
+    <!-- Ask to join, and return immediately. -wait=false is the whole point: the
+         request is submitted and recorded, and the service picks up the wait. -->
+    <SetProperty Id="RequestEnrollment"
+                 Value="&quot;[AGENTFOLDER]vulnaagent.exe&quot; request -server &quot;[SERVER_URL]&quot; -site &quot;[SITE_CODE]&quot; -server-ca &quot;[SERVER_CA]&quot; -wait=false"
+                 Before="RequestEnrollment"
+                 Sequence="execute" />
+    <CustomAction Id="RequestEnrollment"
+                  BinaryRef="Wix4UtilCA_X64"
+                  DllEntry="WixQuietExec64"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+
     <InstallExecuteSequence>
       <!-- Only on a fresh install: re-enrolling an already-enrolled host would
            mint a second probe identity for the same machine. -->
@@ -173,6 +253,12 @@
       <!-- Anchored to StartServices so the service finds enrollment state present. -->
       <Custom Action="EnrollAgent" Before="StartServices" Condition="NOT Installed AND ENROLL_TOKEN" />
       <Custom Action="RemoveEnrollToken" After="EnrollAgent" Condition="NOT Installed AND ENROLL_TOKEN" />
+      <!-- The interactive path, taken only when no token was supplied and the
+           dialog was answered. Return="ignore": an unreachable VulnaDash is a
+           reason to finish installing and let the service retry, not a reason to
+           roll the whole install back. -->
+      <Custom Action="RequestEnrollment" Before="StartServices"
+              Condition="NOT Installed AND NOT ENROLL_TOKEN AND SERVER_URL AND SITE_CODE" />
     </InstallExecuteSequence>
 
     <Feature Id="Main" Title="Vulna Agent" Level="1">
