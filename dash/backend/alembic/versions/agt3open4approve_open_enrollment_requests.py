@@ -48,7 +48,15 @@ def upgrade() -> None:
         sa.Column('decided_at', sa.DateTime(timezone=True), nullable=True),
         sa.Column('decided_by', sa.Uuid(), nullable=True),
         sa.Column('probe_id', sa.Uuid(), nullable=True),
-        sa.Column('created_at', sa.DateTime(timezone=True), nullable=False),
+        # CreatedAtMixin leaves this to the database, so the default has to exist
+        # here. Without it an insert fails on a migrated database while passing in
+        # tests, which build their tables from the models instead.
+        sa.Column(
+            'created_at',
+            sa.DateTime(timezone=True),
+            server_default=sa.text('(CURRENT_TIMESTAMP)'),
+            nullable=False,
+        ),
         sa.ForeignKeyConstraint(['organization_id'], ['organizations.id'], ondelete='CASCADE'),
         sa.ForeignKeyConstraint(['site_id'], ['sites.id'], ondelete='CASCADE'),
         sa.ForeignKeyConstraint(['decided_by'], ['users.id'], ondelete='SET NULL'),
