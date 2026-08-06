@@ -15,6 +15,8 @@ package traymenu
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"syscall"
 	"unsafe"
 
@@ -29,6 +31,7 @@ var (
 
 	shellNotifyIcon  = shell32.NewProc("Shell_NotifyIconW")
 	loadIcon         = user32.NewProc("LoadIconW")
+	loadImage        = user32.NewProc("LoadImageW")
 	createPopupMenu  = user32.NewProc("CreatePopupMenu")
 	destroyMenu      = user32.NewProc("DestroyMenu")
 	appendMenu       = user32.NewProc("AppendMenuW")
@@ -47,23 +50,30 @@ var (
 )
 
 const (
-	nimAdd           = 0x00000000
-	nimModify        = 0x00000001
-	nimDelete        = 0x00000002
-	nifMessage       = 0x00000001
-	nifIcon          = 0x00000002
-	nifTip           = 0x00000004
-	wmDestroy        = 0x0002
-	wmCommand        = 0x0111
-	wmTimer          = 0x0113
-	wmRButtonUp      = 0x0205
-	wmLButtonUp      = 0x0202
-	wmTrayCallback   = 0x0400 + 1 // WM_APP + 1
-	mfString         = 0x00000000
-	mfSeparator      = 0x00000800
-	mfGrayed         = 0x00000001
-	tpmRightButton   = 0x0002
-	idiApplication   = 32512
+	nimAdd         = 0x00000000
+	nimModify      = 0x00000001
+	nimDelete      = 0x00000002
+	nifMessage     = 0x00000001
+	nifIcon        = 0x00000002
+	nifTip         = 0x00000004
+	wmDestroy      = 0x0002
+	wmCommand      = 0x0111
+	wmTimer        = 0x0113
+	wmRButtonUp    = 0x0205
+	wmLButtonUp    = 0x0202
+	wmTrayCallback = 0x0400 + 1 // WM_APP + 1
+	mfString       = 0x00000000
+	mfSeparator    = 0x00000800
+	mfGrayed       = 0x00000001
+	tpmRightButton = 0x0002
+	idiApplication = 32512
+	imageIcon      = 1
+	lrLoadFromFile = 0x00000010
+	lrDefaultSize  = 0x00000040
+	lrShared       = 0x00008000
+	// The icon file ships beside the executable rather than being compiled in,
+	// which keeps the build free of a resource-compiler step.
+	iconFileName     = "vulna.ico"
 	refreshTimerID   = 1
 	refreshEveryMSec = 5000
 )
@@ -181,14 +191,40 @@ func (t *Tray) createWindow() error {
 	return nil
 }
 
+// brandIcon loads the Vulna mark from beside the executable.
+//
+// Falls back to the stock application icon rather than failing: an installation
+// missing its icon file should still show that the agent is running, which is the
+// point of the tray. Loaded at the shell's preferred size so the multi-resolution
+// file supplies the right one for the current DPI.
+func brandIcon() windows.Handle {
+	executable, err := os.Executable()
+	if err == nil {
+		path, err := windows.UTF16PtrFromString(
+			filepath.Join(filepath.Dir(executable), iconFileName),
+		)
+		if err == nil {
+			handle, _, _ := loadImage.Call(
+				0, uintptr(unsafe.Pointer(path)), imageIcon, 0, 0,
+				lrLoadFromFile|lrDefaultSize|lrShared,
+			)
+			if handle != 0 {
+				return windows.Handle(handle)
+			}
+		}
+	}
+	stock, _, _ := loadIcon.Call(0, uintptr(idiApplication))
+	return windows.Handle(stock)
+}
+
 func (t *Tray) addIcon() error {
-	icon, _, _ := loadIcon.Call(0, uintptr(idiApplication))
+	icon := brandIcon()
 	t.icon = notifyIconData{
 		HWnd:             t.hwnd,
 		UID:              1,
 		UFlags:           nifMessage | nifIcon | nifTip,
 		UCallbackMessage: wmTrayCallback,
-		HIcon:            windows.Handle(icon),
+		HIcon:            icon,
 	}
 	t.icon.CbSize = uint32(unsafe.Sizeof(t.icon))
 	t.setTip()

@@ -8,9 +8,15 @@
     the OS build state requires it. That privilege is also why the agent runs no
     child processes and accepts no target but its own host — see the endpoint's
     signed-policy enforcement.
-  * Enrollment is a separate step, driven by ENROLL_TOKEN and SERVER_URL
-    properties. The installer never bakes a token into the package, so the same
-    MSI is safe to stage on a file share.
+  * One package serves both install paths. Double-clicking it installs the
+    software and leaves the endpoint unenrolled, because a package cannot know
+    which VulnaDash it belongs to; msiexec with SERVER_URL and ENROLL_TOKEN
+    installs and enrols in one step, which is the mass-deployment path.
+  * Enrollment is therefore optional and driven by properties. The installer never
+    bakes a token into the package, so the same MSI is safe to stage on a share.
+  * The tray companion is a separate process because a LocalSystem service runs in
+    session 0 and cannot draw a tray icon. It is registered to start per user at
+    logon and runs as that user, read-only.
   * The token is passed to the enrollment step through the environment rather than
     the command line, so it does not persist in the MSI log or a process listing.
   * Uninstall stops and removes the service but leaves ProgramData state in place.
@@ -18,6 +24,7 @@
     centrally; deleting its identity here would strand the probe record.
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui"
      xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
 
   <Package Name="Vulna Agent"
@@ -32,6 +39,10 @@
     <MajorUpgrade DowngradeErrorMessage="A newer version of Vulna Agent is already installed." />
     <MediaTemplate EmbedCab="yes" />
 
+    <!-- The same mark in Add/Remove Programs, so the entry is recognisable. -->
+    <Icon Id="VulnaIcon" SourceFile="$(var.IconFile)" />
+    <Property Id="ARPPRODUCTICON" Value="VulnaIcon" />
+
     <!-- 64-bit only: there is no supported 32-bit Windows target. -->
     <Launch Condition="VersionNT64" Message="Vulna Agent requires 64-bit Windows." />
 
@@ -40,7 +51,16 @@
     <Property Id="ENROLL_TOKEN" Hidden="yes" Secure="yes" />
     <Property Id="SERVER_CA" Secure="yes" />
 
-    <Launch Condition="SERVER_URL" Message="SERVER_URL must be supplied (the VulnaDash base URL)." />
+    <!-- Deliberately no launch condition on SERVER_URL. Requiring it would make
+         double-clicking the package fail outright, and installing the software
+         without yet knowing its orchestrator is a legitimate state: the endpoint
+         simply stays unenrolled until someone runs `vulnaagent enroll`. -->
+
+    <!-- A conventional wizard for the double-click path: progress and a finish
+         page rather than a package that appears to do nothing. Unattended
+         installs pass /qn and never see it. -->
+    <ui:WixUI Id="WixUI_Minimal" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtf)" />
 
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="Vulna">
@@ -80,6 +100,23 @@
                         Stop="both"
                         Remove="uninstall"
                         Wait="yes" />
+      </Component>
+
+      <Component Id="TrayCompanion" Guid="*">
+        <File Id="vulnatray.exe" Source="$(var.TrayBinary)" KeyPath="yes" />
+        <!-- The Vulna mark, loaded by the tray at runtime from beside the
+             executable. Shipping it as a file rather than compiling it in keeps
+             the build free of a resource-compiler step. -->
+        <File Id="vulna.ico" Source="$(var.IconFile)" />
+
+        <!-- HKLM so the tray starts for whoever logs on, in their own session and
+             with their own rights. It only reads the status file the service
+             publishes, so running it confers nothing. -->
+        <RegistryValue Root="HKLM"
+                       Key="Software\Microsoft\Windows\CurrentVersion\Run"
+                       Name="VulnaAgentTray"
+                       Type="string"
+                       Value="&quot;[AGENTFOLDER]vulnatray.exe&quot;" />
       </Component>
     </ComponentGroup>
 

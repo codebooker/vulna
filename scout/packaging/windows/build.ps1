@@ -38,6 +38,8 @@ $scoutRoot = Resolve-Path (Join-Path $PSScriptRoot '..' '..')
 $outputDir = Join-Path $scoutRoot 'bin'
 $binaryName = "vulnaagent-windows-$Architecture.exe"
 $binaryPath = Join-Path $outputDir $binaryName
+$trayName = "vulnatray-windows-$Architecture.exe"
+$trayPath = Join-Path $outputDir $trayName
 $msiPath = Join-Path $outputDir "VulnaAgent-$Version-$Architecture.msi"
 
 New-Item -ItemType Directory -Force -Path $outputDir | Out-Null
@@ -55,8 +57,14 @@ try {
     $info = 'github.com/codebooker/vulna/scout/internal/buildinfo'
     # The commit is stamped so a deployed agent can be identified from the tray and
     # from VulnaDash, rather than every build reporting the same version string.
-    & go build -trimpath -ldflags "-s -w -X $info.Version=$Version -X $info.Commit=$commit -X $info.Date=$built" -o $binaryPath ./cmd/vulnaagent
+    $stamp = "-X $info.Version=$Version -X $info.Commit=$commit -X $info.Date=$built"
+    & go build -trimpath -ldflags "-s -w $stamp" -o $binaryPath ./cmd/vulnaagent
     if ($LASTEXITCODE -ne 0) { throw "go build failed with exit code $LASTEXITCODE" }
+
+    # -H windowsgui so the tray does not flash a console window at every logon.
+    Write-Host "Building $trayName"
+    & go build -trimpath -ldflags "-s -w $stamp -H windowsgui" -o $trayPath ./cmd/vulnatray
+    if ($LASTEXITCODE -ne 0) { throw "tray build failed with exit code $LASTEXITCODE" }
 }
 finally {
     Pop-Location
@@ -72,8 +80,9 @@ function Invoke-Sign([string]$Path) {
     if ($LASTEXITCODE -ne 0) { throw "signtool failed with exit code $LASTEXITCODE" }
 }
 
-# The executable is signed first so the MSI embeds a signed payload.
+# Both executables are signed first so the MSI embeds signed payloads.
 Invoke-Sign $binaryPath
+Invoke-Sign $trayPath
 
 Write-Host "Building $msiPath"
 & wix build `
@@ -81,7 +90,11 @@ Write-Host "Building $msiPath"
     -arch $(if ($Architecture -eq 'arm64') { 'arm64' } else { 'x64' }) `
     -d "ProductVersion=$Version" `
     -d "AgentBinary=$binaryPath" `
+    -d "TrayBinary=$trayPath" `
+    -d "IconFile=$(Join-Path $PSScriptRoot 'vulna.ico')" `
+    -d "LicenseRtf=$(Join-Path $PSScriptRoot 'License.rtf')" `
     -ext WixToolset.Util.wixext `
+    -ext WixToolset.UI.wixext `
     -o $msiPath
 if ($LASTEXITCODE -ne 0) { throw "wix build failed with exit code $LASTEXITCODE" }
 
