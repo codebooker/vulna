@@ -92,9 +92,16 @@ jobs:
             throw "install failed with exit code $($p.ExitCode)"
           }
 
+          # Show what landed before asserting anything about it. A bare "file not
+          # found" from a package that reported success is not a diagnosis.
+          Write-Host '--- installed tree ---'
+          Get-ChildItem 'C:\Program Files\Vulna' -Recurse -ErrorAction SilentlyContinue |
+            ForEach-Object { Write-Host "  $($_.FullName)" }
+          Write-Host '--- end tree ---'
+
           $agent = 'C:\Program Files\Vulna\Agent\vulnaagent.exe'
           foreach ($f in @($agent, 'C:\Program Files\Vulna\Agent\vulnatray.exe', 'C:\Program Files\Vulna\Agent\vulna.ico')) {
-            if (-not (Test-Path $f)) { throw "missing after install: $f" }
+            if (-not (Test-Path -LiteralPath $f)) { throw "missing after install: $f" }
           }
 
           $svc = Get-Service VulnaAgent -ErrorAction SilentlyContinue
