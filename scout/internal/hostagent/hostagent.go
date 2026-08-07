@@ -418,6 +418,18 @@ func runRun(args []string, stdout, stderr io.Writer) int {
 		return code
 	}
 
+	// In a console, refuse rather than idle. Serve waits for an identity because a
+	// service that exits has failed to start, and Windows Installer rolls the
+	// install back — but a person who typed this wants to be told, not left
+	// staring at a process that looks busy and is not.
+	if store, err := storage.New(cfg.StateDir); err == nil && !store.IsEnrolled() {
+		if _, pending, pendErr := store.LoadPending(); pendErr == nil && !pending {
+			fmt.Fprintln(stderr,
+				"vulnaagent: not enrolled; run 'vulnaagent enroll' or 'vulnaagent request' first")
+			return 1
+		}
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	return Serve(ctx, cfg, stdout, stderr)
@@ -480,25 +492,74 @@ func completePendingEnrollment(
 	return nil
 }
 
+// enrollmentRecheckInterval is how often an idle endpoint looks for an identity.
+// Slow, because nothing arrives on its own: somebody has to run a command or an
+// installer has to write a pending request.
+const enrollmentRecheckInterval = 30 * time.Second
+
+// waitForEnrollment blocks until this endpoint has an identity, and reports
+// whether it got one.
+//
+// Exiting instead would be wrong twice over. A Windows service that stops because
+// it has nothing to do yet has, as far as the control manager is concerned, failed
+// to start — and Windows Installer treats that as a failed install and rolls the
+// whole package back. An endpoint installed before anyone decided which VulnaDash
+// it belongs to is a legitimate state, documented as such, and it must not take
+// the installation down with it.
+//
+// So the service comes up, says what it is waiting for, and keeps waiting. It
+// picks up an identity whenever one appears: an administrator running `enroll` or
+// `request` later, or an approval landing on a request the installer already
+// submitted.
+func waitForEnrollment(
+	ctx context.Context, cfg config.Config, store *storage.Store, stdout, stderr io.Writer,
+) bool {
+	announced := false
+	for {
+		if store.IsEnrolled() {
+			return true
+		}
+
+		// An installer that waited for approval would hang until somebody opened a
+		// browser and clicked. It submits the request and exits; finishing the wait
+		// is this loop's job.
+		if _, pending, err := store.LoadPending(); err == nil && pending {
+			if err := completePendingEnrollment(ctx, cfg, store, stdout, stderr); err == nil {
+				return true
+			} else if ctx.Err() != nil {
+				return false
+			}
+			// A denial or an expiry is not something a retry fixes, so fall through
+			// and idle rather than spinning against a settled decision.
+		}
+
+		if !announced {
+			fmt.Fprintln(stdout,
+				"vulnaagent: not enrolled; waiting. Run 'vulnaagent request' or 'vulnaagent enroll' to join a VulnaDash.")
+			announced = true
+		}
+		_ = WriteStatus(cfg.StateDir, Status{
+			ServerURL: cfg.ServerURL,
+			LastError: "not enrolled",
+		})
+
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(enrollmentRecheckInterval):
+		}
+	}
+}
+
 func Serve(ctx context.Context, cfg config.Config, stdout, stderr io.Writer) int {
 	store, err := storage.New(cfg.StateDir)
 	if err != nil {
 		fmt.Fprintf(stderr, "vulnaagent: %v\n", err)
 		return 1
 	}
-	if !store.IsEnrolled() {
-		// An installer that waited here would hang until somebody opened a browser
-		// and clicked approve. It submits the request and exits; finishing the wait
-		// is the service's job, which is why this runs before the not-enrolled
-		// refusal rather than instead of it.
-		if err := completePendingEnrollment(ctx, cfg, store, stdout, stderr); err != nil {
-			fmt.Fprintf(stderr, "vulnaagent: %v\n", err)
-			return 1
-		}
-	}
-	if !store.IsEnrolled() {
-		fmt.Fprintln(stderr, "vulnaagent: not enrolled; run 'vulnaagent enroll' or 'vulnaagent request' first")
-		return 1
+	if !store.IsEnrolled() && !waitForEnrollment(ctx, cfg, store, stdout, stderr) {
+		// Cancelled while waiting. A clean stop, not a failure.
+		return 0
 	}
 	state, err := store.LoadState()
 	if err != nil {

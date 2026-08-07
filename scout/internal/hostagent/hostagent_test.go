@@ -2,11 +2,14 @@ package hostagent
 
 import (
 	"bytes"
+	"context"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/codebooker/vulna/scout/internal/config"
 	"github.com/codebooker/vulna/scout/internal/scanners"
 	"github.com/codebooker/vulna/scout/internal/scanners/windows_inventory"
 	"github.com/codebooker/vulna/scout/internal/storage"
@@ -240,5 +243,39 @@ func TestStatusShowsAPendingVerificationCode(t *testing.T) {
 	// way to read the code an administrator has to match.
 	if !strings.Contains(out.String(), "96BC-4F3E") {
 		t.Errorf("status did not report the pending code: %q", out.String())
+	}
+}
+
+func TestServeWaitsInsteadOfExitingWhenNotEnrolled(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.StateDir = dir
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var out, errOut bytes.Buffer
+	done := make(chan int, 1)
+	go func() { done <- Serve(ctx, cfg, &out, &errOut) }()
+
+	// A Windows service that exits because it has nothing to do yet reads to the
+	// control manager as a failed start, and Windows Installer rolls the whole
+	// package back. It must stay up.
+	select {
+	case code := <-done:
+		t.Fatalf("Serve exited (code %d) instead of waiting: %s%s", code, out.String(), errOut.String())
+	case <-time.After(300 * time.Millisecond):
+	}
+
+	cancel()
+	select {
+	case code := <-done:
+		// Cancellation is a clean stop, not a failure.
+		if code != 0 {
+			t.Errorf("expected a clean exit after cancellation, got %d", code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve did not stop after cancellation")
+	}
+	if !strings.Contains(out.String(), "waiting") {
+		t.Errorf("expected the wait to be announced, got %q", out.String())
 	}
 }
