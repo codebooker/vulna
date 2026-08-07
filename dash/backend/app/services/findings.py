@@ -83,7 +83,20 @@ def canonical_finding_key(
 
 async def _resolve_asset(session: AsyncSession, job: ScanJob, ip: str | None) -> Asset | None:
     if not ip:
-        return None
+        # Inventory-derived findings carry no target IP: they describe software
+        # installed on the asset the job itself targeted. Resolve through the
+        # job's own asset, still bounded by the job's organization and site so a
+        # stale asset reference cannot cross a tenant or site boundary.
+        if job.asset_id is None:
+            return None
+        owned = await session.execute(
+            select(Asset).where(
+                Asset.id == job.asset_id,
+                Asset.organization_id == job.organization_id,
+                Asset.site_id == job.site_id,
+            )
+        )
+        return owned.scalars().first()
     result = await session.execute(
         select(Asset)
         .join(AssetIdentifier, AssetIdentifier.asset_id == Asset.id)

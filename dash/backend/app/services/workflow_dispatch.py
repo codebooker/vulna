@@ -19,7 +19,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.core.config import Settings
-from app.models.enums import JobMode, JobStatus, ProbeStatus, WorkflowStageStatus
+from app.models.enums import (
+    JobMode,
+    JobStatus,
+    ProbeKind,
+    ProbeStatus,
+    WorkflowStageStatus,
+)
 from app.models.probe import Probe
 from app.models.scan_job import ScanJob
 from app.models.workflow_run import WorkflowRun
@@ -50,7 +56,12 @@ async def _select_scout(session: AsyncSession, run: WorkflowRun) -> Probe | None
     return (
         await session.execute(
             select(Probe)
-            .where(Probe.site_id == run.site_id, Probe.status == ProbeStatus.ENROLLED)
+            .where(
+                Probe.site_id == run.site_id,
+                Probe.status == ProbeStatus.ENROLLED,
+                # Workflow runs dispatch network assessments; agents cannot run them.
+                Probe.kind == ProbeKind.SCOUT,
+            )
             .order_by(Probe.created_at.asc())
         )
     ).scalars().first()

@@ -41,6 +41,11 @@ class InventorySummary:
     packages_added: int = 0
     packages_updated: int = 0
     packages_removed: int = 0
+    # The reported OS identity, kept apart from the display string written to the
+    # asset. Correlating an operating system needs its name and version as
+    # separate values, and reparsing a joined string to recover them is lossy.
+    operating_system_name: str | None = None
+    operating_system_version: str | None = None
 
 
 @dataclass(frozen=True)
@@ -63,6 +68,23 @@ def _text(value: Any, *, field: str, maximum: int, required: bool = False) -> st
     if len(value) > maximum:
         raise SoftwareInventoryError(f"{field} exceeds {maximum} characters")
     return value or None
+
+
+# What a reported entry is. A collector that predates this field reports
+# applications, which is what every earlier collector could see.
+_PACKAGE_KINDS = frozenset({"application", "driver"})
+
+
+def _package_kind(value: Any) -> str:
+    """Normalize the reported kind, defaulting to application.
+
+    An unrecognized value is not trusted into the record: a driver finding reads
+    differently to an operator than an application one, so the distinction has to
+    mean something.
+    """
+    if isinstance(value, str) and value in _PACKAGE_KINDS:
+        return value
+    return "application"
 
 
 def _date(value: Any) -> date | None:
@@ -123,6 +145,7 @@ def parse_inventory(raw: bytes) -> tuple[dict[str, Any], list[dict[str, Any]]]:
                 "publisher": _text(row.get("publisher"), field="publisher", maximum=255),
                 "product_key": _text(row.get("product_key"), field="product_key", maximum=255),
                 "install_date": _date(row.get("install_date")),
+                "kind": _package_kind(row.get("kind")),
             }
         )
     return operating_system, parsed
@@ -174,6 +197,7 @@ async def ingest_inventory(
     for package in packages:
         identity = (package["package_key"], package["architecture"].casefold())
         observed.add(identity)
+        kind = package.pop("kind", "application")
         item = by_identity.get(identity)
         change = SoftwareChangeType.OBSERVED
         previous_version: str | None = None
@@ -185,7 +209,7 @@ async def ingest_inventory(
                 source=source,
                 first_seen_at=now,
                 last_seen_at=now,
-                metadata_json={},
+                metadata_json={"kind": kind},
                 **package,
             )
             session.add(item)
@@ -202,6 +226,7 @@ async def ingest_inventory(
             item.publisher = package["publisher"]
             item.product_key = package["product_key"]
             item.install_date = package["install_date"]
+            item.metadata_json = {**(item.metadata_json or {}), "kind": kind}
             item.last_seen_at = now
         session.add(
             SoftwareInventoryHistory(
@@ -242,7 +267,14 @@ async def ingest_inventory(
             )
         )
     asset.last_assessed_at = now
-    return InventorySummary(len(packages), added, updated, removed)
+    return InventorySummary(
+        len(packages),
+        added,
+        updated,
+        removed,
+        operating_system_name=os_name,
+        operating_system_version=os_version,
+    )
 
 
 async def evaluate_eol(

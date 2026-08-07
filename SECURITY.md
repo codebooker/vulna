@@ -20,9 +20,12 @@ convenience:
 - **No arbitrary remote shell.** The orchestrator never accepts or transmits an
   arbitrary command string for a probe to execute. Scanners run through typed,
   versioned plugin manifests with allowlisted arguments.
-- **Local target enforcement.** Each VulnaScout stores a signed local policy and
-  independently rejects any target outside its approved CIDRs, any out-of-scope
-  DNS resolution or redirect, and any prohibited profile.
+- **Local target enforcement.** Every endpoint stores a signed local policy and
+  independently rejects anything that policy does not grant — an out-of-scope
+  target, DNS resolution, or redirect, and any prohibited profile. What the
+  policy grants differs by kind: a VulnaScout is scoped to its approved CIDRs; a
+  VulnaAgent has **no CIDRs at all** and is scoped to its own host, so it accepts
+  loopback and refuses network scan jobs outright.
 - **Outbound-only probes.** Probes initiate all communication over HTTPS with
   mutual TLS; no inbound management port is required.
 - **Signed jobs and policies.** Job envelopes and local policies are signed
@@ -56,8 +59,13 @@ only the `main` branch receives security fixes.
 
 ## Scope
 
-In scope: the VulnaDash orchestrator, VulnaScout agent, plugin framework, and
-their default configurations. Out of scope: vulnerabilities in third-party
+In scope: the VulnaDash orchestrator, VulnaScout agent, the VulnaAgent Windows
+service and its `vulnatray.exe` companion, the VulnaAgent MSI (including its
+enrollment custom actions and the properties they consume), the plugin framework,
+and their default configurations. Windows support is pre-release and the MSI has
+not yet been built or verified, so reports against it are welcome and will be
+read as reports against unreleased code. Out of scope: vulnerabilities in
+third-party
 scanner tools (Nmap, Nuclei, ZAP, testssl.sh, Metasploit) — report those to
 their respective projects — and issues that require already-compromised
 credentials or physical access beyond the documented threat model.
@@ -80,3 +88,21 @@ and release signing run in the `security` CI workflow. Because
 subpackages are absent from every supported CLI and Scout build graph. The
 `govulncheck` JSON gate fails reachable dependency function traces, while reporting
 module/version-only findings separately; this distinction is regression-tested.
+
+### Windows packages
+
+This applies **once signed MSIs ship**; no release currently carries one, and the
+Ed25519 manifest above covers no Windows artifact today.
+
+A `SHA256SUMS` entry is not what Windows checks, so an MSI needs its own
+verification. Confirm the Authenticode signature before installing:
+
+```powershell
+Get-AuthenticodeSignature .\VulnaAgent-<version>-<arch>.msi | Format-List Status, SignerCertificate
+```
+
+`Status` must be `Valid`, and the signer must be the certificate named in the
+release notes — a valid signature by an unexpected signer is not a pass. An
+unsigned MSI leaves an endpoint no way to distinguish a genuine package from a
+substituted one, so treat any unsigned build as development-only regardless of
+where it was downloaded from.

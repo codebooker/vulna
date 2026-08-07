@@ -70,6 +70,11 @@ func resultFormat(scanner string) string {
 		return "zap_json"
 	case "metasploit":
 		return "metasploit_json"
+	case "ssh_inventory", "winrm_inventory", "windows_inventory":
+		// Every inventory collector shares one payload schema. Named explicitly
+		// rather than left to the fallback so adding a collector is a deliberate
+		// decision about its wire format.
+		return "software_inventory_json"
 	default:
 		return "software_inventory_json"
 	}

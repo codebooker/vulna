@@ -31,6 +31,29 @@ Grant and role changes increment the principal's authorization version. User
 sessions are revoked immediately; previously issued API tokens become stale. Vulna
 refuses removal of the last active administrator's administrator grant.
 
+## Endpoint enrollment and agent inventory
+
+Two endpoint operations are worth naming because their keys are not the ones a
+reader would guess.
+
+**Deciding a pending enrollment request** — a machine that asked to join under
+interactive enrollment, including a Windows PC installed by double-clicking the
+VulnaAgent MSI — uses `scouts.manage`, site-scoped to the site the request names.
+The same key lists the queue. Approving additionally requires interactive
+**step-up** authentication, because approving is the moment a key is certified
+and an endpoint exists; the administrator matching the verification code should
+be the person actually at the keyboard. Denying requires `scouts.manage` but not
+step-up: it issues nothing and discards the key material. The submit and poll
+endpoints the machine itself calls are unauthenticated by necessity — nobody is
+present to supply a credential — and safe because neither issues anything before
+a decision.
+
+**Dispatching agent inventory** (`POST /api/v1/jobs/agent-inventory`) requires
+both `jobs.create` and `jobs.manage`, each at the endpoint's site. `jobs.create`
+alone is deliberately not enough: a pentest approver holds it so it can request
+an active web assessment, and is not meant to create ordinary work. Inventory is
+ordinary work, so it takes the ordinary-work key too.
+
 ## Service accounts
 
 Service accounts are non-interactive principals for automation. They have no email,

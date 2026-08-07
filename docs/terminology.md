@@ -14,10 +14,32 @@ Plain-English translations of the scanner and vulnerability language Vulna uses.
   scanned outside an approved scope.
 - **Appliance** — the central Vulna installation: dashboard, API, database,
   workers, reports, and a bundled local Scout.
-- **Scout** — an assessment agent that runs scanner stages at its location and
-  independently enforces its signed local policy.
+- **Scout** — an endpoint that runs scanner stages at its location and
+  independently enforces its signed local policy. A Scout assesses the networks
+  approved for it, not the host it runs on. It is a different thing from an
+  Agent, below; the two words are not interchangeable in Vulna.
 - **Relay** — a scanner-free WireGuard endpoint. The appliance's central Scout
   scans an approved remote network through the Relay tunnel.
+- **Agent** — VulnaAgent: a Windows service and a companion tray program
+  installed on one PC, laptop, or server. It inventories that machine's installed
+  software (machine-wide and per-user), its kernel-mode drivers, and its OS build,
+  and uploads them for CVE correlation. It holds no network scope, runs no
+  scanner, and can only assess the host it is installed on. A network scan job
+  sent to an agent is refused. Windows platforms are pre-release.
+- **Endpoint kind** — which of the three roles an endpoint has: `scout`, `agent`,
+  or `relay`. The kind is fixed by the enrollment token, or by the server when a
+  pending request is approved. An endpoint never chooses its own kind, so a
+  machine cannot enroll as an agent and then claim network scope.
+- **Enrollment request** — a machine waiting for an administrator to approve it.
+  It is created when a machine enrolls interactively rather than with a token.
+  A request authorizes nothing: an endpoint is dispatched no work until it is
+  approved, and an approved agent's scope is still only its own host. Requests
+  are capped per site and expire.
+- **Verification code** — the short code (for example `96BC-4F3E`) that the
+  enrolling machine displays and the approver matches before approving. It is
+  derived from the public key inside that machine's certificate signing request,
+  so approving the code certifies that exact key. The hostname shown beside it is
+  self-reported and proves nothing on its own.
 - **Preset** — a named, safe bundle of scan stages (for example "Standard" or
   "Fragile / IoT Safe"). You pick an outcome, not scanner flags.
 - **Authenticated inventory** — read-only software and OS collection over SSH or

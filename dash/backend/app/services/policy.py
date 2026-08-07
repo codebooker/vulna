@@ -15,6 +15,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
+from app.models.enums import ProbeKind
 from app.models.network import Network, NetworkScout
 from app.models.network_scope import NetworkScope
 from app.models.probe import Probe
@@ -25,11 +26,39 @@ from app.models.relay import Relay
 _DEFAULT_ALLOWED_MODES = ["vulnerability_assessment"]
 _DEFAULT_ALLOWED_PLUGINS = ["nmap", "nuclei", "testssl", "zap"]
 
+# How a probe is permitted to choose targets at all. ``cidr`` is the historical
+# behavior: targets must fall inside an approved range. ``self`` authorizes one
+# thing only — the host the endpoint runs on — and carries no ranges whatsoever.
+TARGET_MODE_CIDR = "cidr"
+TARGET_MODE_SELF = "self"
+
+# The only target a self-scoped endpoint may be given. Expressed as a real
+# loopback prefix rather than a sentinel word so it parses under the same target
+# grammar every endpoint already implements: an agent enforces "this target is
+# loopback" as a positive check, and an endpoint holding a network policy rejects
+# it for being outside its approved ranges. Both directions fail closed.
+AGENT_SELF_TARGET = "127.0.0.1/32"
+
+# A VulnaAgent runs local read-only collectors on one machine. It gets no network
+# scanner, so a compromised orchestrator cannot turn a fleet of agents into a
+# distributed scanner even if it could forge scope.
+_AGENT_ALLOWED_MODES = ["vulnerability_assessment"]
+_AGENT_ALLOWED_PLUGINS = ["windows_inventory"]
+
 _DEFAULT_LIMITS = {
     "max_hosts": 256,
     "max_parallel_hosts": 8,
     "max_packets_per_second": 1000,
     "max_duration_seconds": 10800,
+}
+
+_AGENT_LIMITS = {
+    "max_hosts": 1,
+    "max_parallel_hosts": 1,
+    # A local collector sends no network packets. The value is positive rather
+    # than zero because the endpoint treats zero as "no limit".
+    "max_packets_per_second": 1,
+    "max_duration_seconds": 900,
 }
 
 _DURATION_HOST_STEP = 256
@@ -79,10 +108,51 @@ def _int_or_default(values: list[int | None], default: int) -> int:
     return min(present) if present else default
 
 
+def _agent_policy_document(probe: Probe) -> dict[str, Any]:
+    """Build the self-scoped local policy for a VulnaAgent.
+
+    An agent is authorized on exactly one thing: the host it is installed on.
+    That is expressed by ``target_mode: "self"`` together with an empty range
+    list, which is belt-and-braces on purpose. A current agent enforces
+    loopback-only from ``target_mode``; anything that ignored the field would
+    still find no approved range and reject every target, so the unknown-field
+    case fails closed rather than open.
+
+    Deliberately withheld: every network scanner, controlled-pentest mode, active
+    web scanning, and credential delivery. An agent needs none of them — it reads
+    local state as a local process — and withholding them here means a
+    compromised orchestrator cannot repurpose a fleet of agents as a distributed
+    scanner, because the signed policy each one independently enforces never
+    permitted a scanner in the first place.
+    """
+    return {
+        # Unchanged: the endpoint hard-rejects any schema_version but 1, so a bump
+        # would fail every deployed endpoint closed. New fields are additive and
+        # signature-safe because verification recanonicalizes the received keys.
+        "schema_version": 1,
+        # An agent's authority does not come from network scope, so there is no
+        # scope version to track.
+        "policy_version": 0,
+        "probe_id": str(probe.id),
+        "site_id": str(probe.site_id),
+        "target_mode": TARGET_MODE_SELF,
+        "approved_cidrs": [],
+        "denied_cidrs": [],
+        "allow_public_addresses": False,
+        "allowed_modes": list(_AGENT_ALLOWED_MODES),
+        "allowed_plugins": list(_AGENT_ALLOWED_PLUGINS),
+        "active_web_scans_allowed": False,
+        "credentialed_scans_allowed": False,
+        "limits": dict(_AGENT_LIMITS),
+    }
+
+
 async def build_policy_document(
     session: AsyncSession, probe: Probe, settings: Settings
 ) -> dict[str, Any]:
     """Build the unsigned local-policy payload for a probe."""
+    if probe.kind is ProbeKind.AGENT:
+        return _agent_policy_document(probe)
     scopes = await _probe_scopes(session, probe)
     managed_relay_ids: set[str] = set()
     ordinary_scopes: list[NetworkScope] = []
@@ -146,6 +216,9 @@ async def build_policy_document(
         "policy_version": policy_version,
         "probe_id": str(probe.id),
         "site_id": str(probe.site_id),
+        # Always present so an endpoint never has to infer its authority model
+        # from the absence of a field.
+        "target_mode": TARGET_MODE_CIDR,
         "approved_cidrs": approved,
         "denied_cidrs": denied,
         "allow_public_addresses": allow_public,

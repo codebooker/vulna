@@ -34,6 +34,7 @@ from app.models.enums import (
     GrantScopeType,
     IdentifierType,
     JobMode,
+    ProbeKind,
     ProbeStatus,
     Severity,
 )
@@ -435,7 +436,12 @@ async def rescan_finding(
         )
     probe = await session.scalar(
         select(Probe)
-        .where(Probe.site_id == finding.site_id, Probe.status == ProbeStatus.ENROLLED)
+        .where(
+            Probe.site_id == finding.site_id,
+            Probe.status == ProbeStatus.ENROLLED,
+            # A verification rescan is a network scan, which only a Scout can run.
+            Probe.kind == ProbeKind.SCOUT,
+        )
         .limit(1)
     )
     if probe is None:

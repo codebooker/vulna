@@ -33,6 +33,21 @@
     fields, purpose-bound secret, outbound HTTPS).
 12. Central Relay egress ↔ VulnaRelay ↔ approved site LAN (WireGuard, central
     allow/deny policy, and Relay forwarding rules).
+13. VulnaAgent ↔ VulnaDash (outbound HTTPS + mutual TLS). Unlike a Scout, an
+    agent's signed policy carries `target_mode: "self"` and **zero CIDRs**: its
+    only permitted target is its own loopback, and the orchestrator additionally
+    refuses to create a network scan job for an agent-kind endpoint.
+14. VulnaAgent service (LocalSystem) ↔ the Windows registry and driver state it
+    reads. The privilege is required to read machine-wide installation state,
+    which is why the agent launches no child processes, ships no scanner, and
+    executes nothing a job names.
+15. VulnaAgent service (session 0) ↔ tray companion (the logged-in user's
+    session). One-way: the companion only reads a status file the service
+    publishes. It holds no credential and has no channel back, so a standard user
+    has nothing to send that a privileged process would act on.
+16. Unenrolled machine ↔ VulnaDash enrollment-request endpoint (unauthenticated,
+    per-site opt-in). Nothing is issued before an administrator approves; the
+    request carries only the machine's own CSR.
 
 ## Threats and controls (STRIDE summary)
 
@@ -51,7 +66,30 @@
   and job signing bound the blast radius.
 - Compromised probe uploads forged results → per-probe certificate, server-side
   validation, and correlation reduce trust in a single probe.
-- Enrollment-token theft → short-lived (15 min), single-use, hashed tokens.
+- Enrollment-token theft → tokens are stored only as hashes and never
+  retrievable after minting. A fleet rollout redeems one token many times, so
+  single use is no longer the control: a token carries a lifetime (`15m`, `8h`,
+  or `unlimited`) and a reuse cap, and can be revoked before either bound. An
+  unlimited token is bounded by revocation, not by the clock, and leaving one
+  live after a rollout completes is the operator error this control depends on
+  avoiding.
+- Forged enrollment *request* on the token-less path → nothing is issued before an
+  administrator approves, so a forged request is inert. What the administrator
+  approves is a key, not a name: the verification code is derived from the public
+  key inside the submitted CSR, and the issued certificate binds that same key. An
+  impostor claiming a legitimate machine's hostname cannot present its key and so
+  cannot show its code.
+- Approval-queue flooding → an unauthenticated queue anyone can fill is one an
+  administrator stops reading, which is how a genuinely rogue request gets waved
+  through. Pending requests are capped per site, expire on read, and the endpoint
+  is off entirely until a site sets `allow_open_enrollment`. A wrong site code and
+  a closed site are answered identically, so sites cannot be enumerated.
+- Substituted or unsigned agent package → the MSI must be Authenticode-signed for
+  release; an unsigned package leaves an endpoint no way to distinguish a genuine
+  installer from a replaced one. Unsigned builds are development-only.
+- Tampering with the agent status file to mislead an operator → the file carries
+  no secret and no authority. It is display state for the tray; nothing
+  privileged reads it, and no decision depends on it.
 - Probe private-key theft → keys never leave the probe; revocation on heartbeat.
 - Cross-tenant data leakage → organization ownership enforced in the schema and
   authorization layer; IDOR tests required.

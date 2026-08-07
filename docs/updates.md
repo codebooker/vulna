@@ -23,7 +23,10 @@ vulna rollback                         # revert to the prior known-good version
 `vulna update check` downloads the release manifest plus its `SHA256SUMS` and
 Ed25519 signature and **rejects** anything unsigned, altered, expired, or on the
 wrong channel. It shows the version, security relevance, database-migration impact,
-Scout compatibility, and scanner/template changes.
+Scout and VulnaAgent compatibility, and scanner/template changes. Read the
+compatibility line before updating a stack with Windows agents enrolled: agents
+are not updated by this command and will keep running their installed version
+across the change.
 
 `vulna update`:
 
@@ -49,6 +52,22 @@ volumes and survives a version change.
 
 ## Separate update types
 
-Application, VulnaScout, scanner binaries, scanner templates, and intelligence
-feeds are updated independently. Scout updates use the appliance's side-by-side
-update/rollback; feed refreshes are the normal VulnaWatch sync.
+Application, VulnaScout, VulnaAgent, scanner binaries, scanner templates, and
+intelligence feeds are updated independently. Scout updates use the appliance's
+side-by-side update/rollback; feed refreshes are the normal VulnaWatch sync.
+
+**VulnaAgent is updated by re-running the MSI**, through whatever already deploys
+software to your endpoints (Group Policy, Intune, or a manual run). There is no
+server-push update path for agents: VulnaDash never sends an agent a new binary,
+and the agent never fetches one. That is deliberate — an agent runs as
+LocalSystem on every endpoint it is installed on, and a channel that could
+replace its executable would be the most valuable thing in the product to
+compromise.
+
+A newer package replaces an older one in place and downgrades are refused, so a
+stale MSI cannot silently roll an endpoint back. Re-running the package does
+**not** re-enroll: enrollment runs only on a first install, so an upgrade keeps
+the endpoint's existing identity and its stored server address. The MSI has not
+yet been built or verified on a real image — see
+[capabilities](capabilities.md) and
+[`scout/packaging/windows/README.md`](../scout/packaging/windows/README.md).

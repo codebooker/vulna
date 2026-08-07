@@ -15,6 +15,7 @@ Some capabilities are deliberately disabled until an administrator opts in.
 | Single-host appliance with local Scout | Available | The Scout enrolls automatically but starts with no approved scope. |
 | Remote VulnaScout | Available | Signed Linux `amd64` and `arm64` installer paths; outbound mTLS control channel. |
 | VulnaRelay | Available, opt-in | Scanner-free WireGuard endpoint with central egress policy and kill switches. |
+| VulnaAgent (Windows endpoints) | Pre-release | Self-scoped Windows service plus tray companion. No network scope, no scanner, and network scan jobs are refused. The MSI has not been built or verified. |
 | Asset and service discovery | Available | Nmap-based, scope-controlled discovery and change tracking. |
 | Vulnerability and TLS assessment | Available | Nuclei and testssl.sh stages with bounded, signed workflows. |
 | Web assessment | Available | Passive ZAP runs automatically on discovered HTTP(S) services; active rules require Scout pentest enablement and explicit approval. |
@@ -27,7 +28,10 @@ Some capabilities are deliberately disabled until an administrator opts in.
 |---|---|---|
 | Asset inventory and change history | Available | Assets, services, observations, and material changes are retained. |
 | Tags, dynamic groups, and ownership | Available | Used for filtering, assignment, reporting, and authorization-aware views. |
-| Authenticated software inventory | Available, opt-in | Fixed read-only SSH and WinRM collectors with encrypted credential delivery. |
+| Authenticated software inventory | Available, opt-in | Fixed read-only SSH and WinRM collectors with encrypted credential delivery. On Windows, local VulnaAgent collection is a third mechanism and stores no credential. |
+| Local Windows software inventory | Pre-release | Collected by VulnaAgent on its own host, machine-wide and per user profile. No stored credential, and the host does not have to be reachable from the appliance. |
+| Kernel-mode driver inventory | Pre-release | VulnaAgent reports its own host's kernel-mode drivers, which a network scan cannot see at all. |
+| OS build and revision correlation | Pre-release | VulnaAgent reports the full Windows build revision, which is what distinguishes a patched release from an unpatched one. Per-KB reporting is not implemented. |
 | Passive inventory connectors | Available, opt-in | DHCP, DNS, Active Directory, Entra, UniFi, vCenter, Proxmox, XCP-ng, AWS, Azure, Google Cloud, CSV, and generic API adapters. |
 | Reconciliation and lifecycle analytics | Available | Source links are reversible and observations retain provenance. |
 

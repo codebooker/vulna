@@ -101,13 +101,25 @@ def test_support_matrix_is_well_formed() -> None:
         "browsers",
         "compatibility",
         "endpoint_support",
+        "agent_platforms",
         "scanners",
         "release_channels",
     ):
         assert key in matrix, f"support matrix missing '{key}'"
     assert set(matrix["architectures"]) == {"amd64", "arm64"}
-    assert matrix["endpoint_support"]["native_windows_service"] is False
+    # VulnaAgent is a native Windows service, so the blanket "no Windows service"
+    # assertion no longer holds. What this gate was actually protecting — that no
+    # Scout or Relay is claimed for Windows or macOS — is asserted directly.
+    assert matrix["endpoint_support"]["native_windows_scout_relay_service"] is False
     assert matrix["endpoint_support"]["native_macos_service"] is False
+    # The agent must not be advertised as generally available while its package
+    # has never been built. Overclaiming platform support is exactly what this
+    # file exists to catch.
+    assert matrix["agent_platforms"], "support matrix declares no agent platforms"
+    for platform in matrix["agent_platforms"]:
+        assert platform["tier"] == "pre-release", (
+            f"{platform['name']} is claimed beyond pre-release"
+        )
     assert {c["channel"] for c in matrix["release_channels"]} == {"stable", "maintenance"}
 
 

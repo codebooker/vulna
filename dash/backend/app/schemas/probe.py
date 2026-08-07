@@ -8,7 +8,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.models.enums import ProbeStatus
+from app.models.enums import ProbeKind, ProbeStatus
 from app.models.probe import Probe
 
 
@@ -22,6 +22,10 @@ class ProbeRead(BaseModel):
     site_id: uuid.UUID
     name: str
     description: str | None
+    # What the endpoint is, which decides what it may ever be authorized to do.
+    # Exposed because nothing downstream can tell a network Scout from a
+    # self-scoped agent without it.
+    kind: ProbeKind
     status: ProbeStatus
     # Derived from last_seen_at (not stored).
     online: bool
@@ -87,6 +91,7 @@ def serialize_probe(probe: Probe, *, offline_after_seconds: int) -> ProbeRead:
         site_id=probe.site_id,
         name=probe.name,
         description=probe.description,
+        kind=probe.kind,
         status=probe.status,
         online=is_probe_online(probe, offline_after_seconds=offline_after_seconds),
         certificate_fingerprint=probe.certificate_fingerprint,

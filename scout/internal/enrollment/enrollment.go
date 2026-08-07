@@ -59,6 +59,10 @@ type enrollRequest struct {
 	Token                  string `json:"token"`
 	CSRPEM                 string `json:"csr_pem"`
 	EncryptionPublicKeyB64 string `json:"encryption_public_key_b64"`
+	// Reported so one reusable token can enroll a fleet of hosts and still
+	// produce distinguishable probe names. Display metadata only: the
+	// orchestrator derives no authority from it.
+	Hostname string `json:"hostname,omitempty"`
 }
 
 type enrollResponse struct {
@@ -77,6 +81,21 @@ func Enroll(
 	ctx context.Context,
 	client *http.Client,
 	serverURL, token string,
+	store *storage.Store,
+) (storage.State, error) {
+	return EnrollAs(ctx, client, serverURL, token, "", store)
+}
+
+// EnrollAs is Enroll with a self-reported hostname.
+//
+// A single-use token names exactly one probe, so the ordinary path sends nothing.
+// A token that enrolls many hosts needs each one to identify itself or every probe
+// in the fleet arrives with the same name. The value is a label the orchestrator
+// sanitizes; it is never part of an authorization decision.
+func EnrollAs(
+	ctx context.Context,
+	client *http.Client,
+	serverURL, token, hostname string,
 	store *storage.Store,
 ) (storage.State, error) {
 	var state storage.State
@@ -100,6 +119,7 @@ func Enroll(
 		EncryptionPublicKeyB64: base64.StdEncoding.EncodeToString(
 			credentialPrivateKey.PublicKey().Bytes(),
 		),
+		Hostname: hostname,
 	})
 	if err != nil {
 		return state, fmt.Errorf("encode enroll request: %w", err)
@@ -132,7 +152,22 @@ func Enroll(
 		return state, fmt.Errorf("enrollment response missing certificate or probe id")
 	}
 
-	// Persist the locally-generated key alongside the issued certificate and CA.
+	return persist(store, keyPEM, credentialPrivateKey.Bytes(), er, serverURL)
+}
+
+// persist writes the issued material and the resulting state to disk.
+//
+// Shared by both enrolment paths: whether an administrator authorized the install
+// in advance with a token or approved it afterwards, what lands on disk is the
+// same, and it should not be able to drift between the two.
+func persist(
+	store *storage.Store,
+	keyPEM, credentialKey []byte,
+	er enrollResponse,
+	serverURL string,
+) (storage.State, error) {
+	var state storage.State
+	// The locally-generated key, alongside the issued certificate and CA.
 	if err := store.SaveKey(keyPEM); err != nil {
 		return state, err
 	}
@@ -142,8 +177,10 @@ func Enroll(
 	if err := store.SaveCA([]byte(er.CACertificatePEM)); err != nil {
 		return state, err
 	}
-	if err := store.SaveCredentialKey(credentialPrivateKey.Bytes()); err != nil {
-		return state, err
+	if credentialKey != nil {
+		if err := store.SaveCredentialKey(credentialKey); err != nil {
+			return state, err
+		}
 	}
 
 	state = storage.State{

@@ -197,6 +197,14 @@ class Settings(BaseSettings):
     client_cert_validity_days: int = 90
     # One-time enrollment tokens expire after this many minutes.
     enrollment_token_ttl_minutes: int = 15
+    # How long an interactive enrolment request stays approvable. Long enough for
+    # someone to walk to another desk and ask, short enough that a request nobody
+    # recognizes is gone before it becomes a stale "probably fine" entry.
+    enrollment_request_ttl_minutes: int = 60
+    # Ceiling on pending requests per site. The submission endpoint is
+    # unauthenticated, so this is what stops the approval queue from being filled
+    # with plausible-looking noise until an administrator stops reading it.
+    enrollment_request_max_pending_per_site: int = 50
     # A probe is considered offline if it has not sent a heartbeat within this
     # many seconds.
     probe_offline_after_seconds: int = 180
@@ -217,10 +225,24 @@ class Settings(BaseSettings):
     # not_before/expires_at.
     job_default_ttl_minutes: int = 240
 
+    # How often each VulnaAgent is asked to inventory itself. An agent is meant to
+    # be installed once and keep reporting, so this is a fleet-wide cadence rather
+    # than a per-endpoint schedule.
+    agent_inventory_interval_minutes: int = 720
+    # Cap per sweep so a fleet that all falls due together is worked through over
+    # several sweeps instead of queueing thousands of jobs at once.
+    agent_inventory_max_dispatch_per_sweep: int = 50
+
     # ---- VulnaWatch intelligence feeds (Phase 7) ---------------------------
     # Upstream feed endpoints (overridable, e.g. for an internal mirror). NVD
     # accepts an optional API key to raise its rate limit; never hard-code it.
     nvd_api_url: str = "https://services.nvd.nist.gov/rest/json/cves/2.0"
+    # How far the first NVD sync reaches back. Later syncs resume from the last
+    # success, so this only governs a cold start.
+    nvd_initial_window_days: int = 30
+    # A ceiling on pages per run: a wide window must not turn one scheduled sync
+    # into an unbounded crawl.
+    nvd_max_pages_per_sync: int = 20
     nvd_api_key: str | None = None
     kev_feed_url: str = (
         "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"

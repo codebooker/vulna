@@ -10,11 +10,16 @@ Vulna is a distributed platform with a central appliance (**VulnaDash**), an
 auto-enrolled local **VulnaScout**, and optional remote endpoints. A remote
 VulnaScout runs scanners at its site. A **VulnaRelay** runs no scanners; it
 provides a constrained WireGuard path so the appliance's local Scout can assess
-an approved remote network.
+an approved remote network. A **VulnaAgent** is a Windows endpoint service that
+inventories only the machine it runs on — installed software, kernel-mode
+drivers, and the OS build — which VulnaDash correlates against known CVEs. It
+holds no network scope and ships no scanner, so it complements a Scout rather
+than replacing one.
 
-Scouts initiate all control communication outbound over HTTPS with mutual TLS;
-the orchestrator never opens a management connection to a Scout and never sends
-an arbitrary command. Relays use an mTLS control channel plus a WireGuard tunnel.
+Scouts and Agents initiate all control communication outbound over HTTPS with
+mutual TLS; the orchestrator never opens a management connection to either and
+never sends an arbitrary command. Relays use an mTLS control channel plus a
+WireGuard tunnel.
 
 ```text
                          ┌──────────────┐
@@ -41,6 +46,22 @@ an arbitrary command. Relays use an mTLS control channel plus a WireGuard tunnel
    scanner plugins   scanner plugins
           │                 │
    approved LAN A     approved LAN B
+```
+
+An Agent hangs off the same outbound mTLS control channel, but terminates at a
+single host rather than a LAN, so it is drawn separately:
+
+```text
+┌──────────────────────────────────────┐
+│  Windows endpoint                    │
+│                                      │        ┌────────────────────────┐
+│  VulnaAgent service (LocalSystem) ───┼───────▶│  Vulna central         │
+│         │ writes status.json         │        │  appliance             │
+│         ▼                            │        │                        │
+│  vulnatray.exe (user session)        │        │  signed self-scope,    │
+│  reads status only; sends nothing    │        │  CVE correlation       │
+└──────────────────────────────────────┘        └────────────────────────┘
+      outbound HTTPS + mTLS to :8443; no inbound port on the endpoint
 ```
 
 ## Components
@@ -108,11 +129,43 @@ polls for signed jobs, enforces its signed local policy independently, runs
 scanner plugins in isolated child processes with resource limits, and uploads
 results in resumable chunks. Local durable state lives in SQLite.
 
-The same source tree also builds `vulnarelay`, a separate scanner-free entrypoint.
-It enrolls with a site-bound one-time token, holds an mTLS control certificate and
+The same source tree builds four binaries: `vulnascout` and three scanner-free
+entrypoints — `vulnarelay`, `vulnaagent`, and `vulnatray`.
+
+`vulnarelay` enrolls with a site-bound token, holds an mTLS control certificate and
 its WireGuard private key, reconciles approved/denied routes, and reports tunnel
 health. It never receives scanner credentials or job-signing private keys. See
 [VulnaRelay](relay.md).
+
+### VulnaAgent
+
+`vulnaagent` is the Windows endpoint build, installed as a Windows service running
+as LocalSystem. It collects only what the host reports about itself: installed
+software from the machine-wide `HKLM` 64-bit and 32-bit registry views plus the
+per-user hives enumerated through `HKEY_USERS`, kernel-mode drivers, and the OS
+build. VulnaDash correlates that inventory against known CVEs. LocalSystem is
+required because machine-wide install state and OS build state are not readable
+otherwise; that privilege is the reason the Agent launches no child processes and
+ships no scanner.
+
+An Agent is a third probe kind alongside `scout` and `relay`. The kind is fixed by
+the enrollment token, or by the server for an interactively approved endpoint, and
+is never chosen by the endpoint. Its signed policy carries `target_mode: "self"`:
+zero CIDRs, no scanner, no child processes, loopback only. A network scan job
+dispatched to an Agent is refused outright rather than clamped.
+
+`vulnatray` is a separate process out of necessity, not preference. The service
+runs in session 0, which has no desktop and therefore cannot draw a
+notification-area icon at all. The tray runs in the logged-in user's session and
+only reads the `status.json` file the service publishes; it holds no credential and
+sends the service nothing, so it is not a path back into the service.
+
+Agent state lives in `%ProgramData%\Vulna\agent` (enrollment material, cached
+policy, result queue, `status.json`, and any pending enrollment request); binaries
+live in `%ProgramFiles%\Vulna\Agent`. Windows packaging is in
+`scout/packaging/windows/`. Windows support is pre-release: the MSI builds only on
+Windows with the WiX toolset and has not been built or exercised end to end. See
+[VulnaAgent](agent.md).
 
 ### Supporting components
 
@@ -148,6 +201,28 @@ Vulna uses a **pull model** rather than an always-open command channel:
    is permitted only while both policy layers allow the target and the tunnel is
    up.
 
+## Agent communication model
+
+An Agent reuses the Scout's pull model unchanged — outbound-only mTLS to the
+appliance's listener on port `8443`, no inbound port on the endpoint — with one
+enrollment pre-step and a narrower scope:
+
+1. Enrollment is either token-driven, or a request the endpoint submits and an
+   administrator approves. On the second path the endpoint generates its key pair
+   and CSR locally, records a pending request, and the installer finishes without
+   waiting; the service does the waiting, across reboots if necessary.
+2. The tray shows a verification code derived from the public key inside that CSR.
+   An administrator matches it against the pending entry in VulnaDash and approves,
+   which certifies that exact key. The self-reported hostname shown beside it is a
+   hint and is never evidence. This path exists only on a site that has set
+   `allow_open_enrollment`.
+3. From there the loop is the Scout's: heartbeat, poll for a signed job, validate
+   signature, expiry, and local policy, then upload results in hashed chunks.
+4. The signed policy is `target_mode: "self"`, so there is no network scope to
+   approve and no target to authorize; a scan job is refused rather than narrowed.
+5. VulnaDash dispatches agent inventory on a fleet-wide cadence — every 720 minutes
+   by default — as well as on demand.
+
 ## Defense in depth
 
 Every job is validated in the web app, in the API, in the scheduler, at signing
@@ -165,6 +240,7 @@ Summarized here; rationale lives in [`adr/0001-initial-architecture.md`](adr/000
 | Database | PostgreSQL |
 | Frontend | React, TypeScript, Vite, TanStack Query/Table |
 | Probe | Go (single static binary), SQLite local state |
+| Windows agent | Go service (LocalSystem) plus a separate user-session tray process, packaged as an MSI built with WiX |
 | Reverse proxy | Caddy |
 | Reporting | Jinja2 + WeasyPrint |
 | Job authenticity | Ed25519 signatures |

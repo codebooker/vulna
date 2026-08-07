@@ -31,6 +31,7 @@ from app.models.enums import (
     IdentifierType,
     JobMode,
     JobStatus,
+    ProbeKind,
     ProbeStatus,
 )
 from app.models.network import Network
@@ -711,6 +712,14 @@ async def test_credential(
     if asset is None or probe is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Asset or Scout not found"
+        )
+    if probe.kind is ProbeKind.AGENT:
+        # Authenticated inventory reaches a remote host over SSH/WinRM from a
+        # Scout. An agent collects locally and is never given a credential, so it
+        # is not an eligible runner for this job.
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="A VulnaAgent collects locally and cannot run credentialed inventory",
         )
     await require_site_access(
         session,

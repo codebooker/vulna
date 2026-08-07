@@ -23,11 +23,13 @@ from app.core.config import Settings
 from app.models.asset import Asset, AssetIdentifier
 from app.models.credential import CredentialUsageAudit
 from app.models.enums import (
+    AssetType,
     CredentialProtocol,
     CredentialUsageStatus,
     IdentifierType,
     JobMode,
     JobStatus,
+    ProbeKind,
     WebScanProfile,
 )
 from app.models.network import Network, NetworkScout
@@ -36,7 +38,11 @@ from app.models.probe import Probe
 from app.models.scan_job import ScanJob
 from app.services import credentials as credential_service
 from app.services import presets as preset_service
-from app.services.policy import build_policy_document
+from app.services.policy import (
+    AGENT_SELF_TARGET,
+    TARGET_MODE_SELF,
+    build_policy_document,
+)
 from app.services.scopes import ScopeValidationError, normalize_cidr
 from app.services.signing import get_signer
 
@@ -394,6 +400,15 @@ async def create_scan_job(
             "Active ZAP is not enabled on this Scout; an administrator must enable pentesting"
         )
 
+    if probe.kind is ProbeKind.AGENT:
+        # Refused explicitly rather than left to fail on the empty-scope check
+        # below, so the reason is unambiguous: a network assessment is not a
+        # thing an agent is ever authorized to perform.
+        raise JobValidationError(
+            "This endpoint is a VulnaAgent and cannot run network assessments; "
+            "use an inventory job instead"
+        )
+
     policy = await build_policy_document(session, probe, settings)
     approved = list(policy["approved_cidrs"])
     if not approved:
@@ -599,6 +614,155 @@ async def create_scan_job(
                     status=CredentialUsageStatus.ENCRYPTED_FOR_JOB,
                 )
             )
+    return job
+
+
+# The single stage a VulnaAgent inventory job carries. The plugin name must match
+# the endpoint's registered collector and the agent policy's allowlist, and the
+# stage/plugin pair is what binds the uploaded result to authorized work.
+AGENT_INVENTORY_STAGE = "inventory"
+AGENT_INVENTORY_PLUGIN = "windows_inventory"
+
+
+async def resolve_agent_asset(session: AsyncSession, probe: Probe, *, now: datetime) -> Asset:
+    """Return the asset representing an agent's own host, creating it if needed.
+
+    An agent is installed on exactly one machine, so its asset is not something an
+    operator should have to nominate — on a freshly imaged host there is nothing to
+    nominate yet, because no discovery has ever seen it.
+
+    The asset is keyed by an ``agent_id`` identifier carrying the probe id. That
+    identifier type is weighted as a strong unique match by reconciliation, so when
+    discovery later finds the same machine by IP or MAC the two converge on one
+    asset instead of producing a duplicate.
+    """
+    existing = await session.scalar(
+        select(Asset)
+        .join(AssetIdentifier, AssetIdentifier.asset_id == Asset.id)
+        .where(
+            Asset.organization_id == probe.organization_id,
+            AssetIdentifier.identifier_type == IdentifierType.AGENT_ID,
+            AssetIdentifier.identifier_value == str(probe.id),
+        )
+    )
+    if existing is not None:
+        return existing
+
+    asset = Asset(
+        organization_id=probe.organization_id,
+        site_id=probe.site_id,
+        # The probe name is the agent's reported hostname for any fleet-enrolled
+        # endpoint, which is the most recognizable label available here.
+        canonical_name=probe.name,
+        asset_type=AssetType.WORKSTATION,
+        # An agent reports on itself, so its identity is not inferred.
+        identity_confidence=100,
+        first_seen_at=now,
+        last_seen_at=now,
+    )
+    session.add(asset)
+    await session.flush()
+    session.add(
+        AssetIdentifier(
+            asset_id=asset.id,
+            identifier_type=IdentifierType.AGENT_ID,
+            identifier_value=str(probe.id),
+            confidence=100,
+            first_seen_at=now,
+            last_seen_at=now,
+        )
+    )
+    await session.flush()
+    return asset
+
+
+async def create_agent_inventory_job(
+    session: AsyncSession,
+    probe: Probe,
+    settings: Settings,
+    *,
+    asset_id: uuid.UUID,
+    created_by: uuid.UUID | None,
+    not_before: datetime | None = None,
+    expires_at: datetime | None = None,
+) -> ScanJob:
+    """Validate, build, sign, and persist a self-scoped inventory job for an agent.
+
+    Deliberately separate from :func:`create_scan_job` rather than a branch inside
+    it. The two job shapes share no validation: there is no scope to check, no
+    preset to resolve, no host count to bound, and no credential to deliver. A
+    separate function means the agent path cannot inherit network-scan behavior by
+    accident, and the network path cannot acquire a scope bypass.
+    """
+    if probe.kind is not ProbeKind.AGENT:
+        raise JobValidationError("Inventory jobs can only be dispatched to a VulnaAgent")
+
+    policy = await build_policy_document(session, probe, settings)
+    # Defensive: the agent policy builder is the only thing that produces this
+    # mode, but a job must never be signed for a self target under a policy that
+    # authorizes network ranges.
+    if policy.get("target_mode") != TARGET_MODE_SELF:
+        raise JobValidationError("The endpoint's policy does not authorize a self-scoped job")
+
+    asset = await session.scalar(
+        select(Asset).where(
+            Asset.id == asset_id,
+            Asset.organization_id == probe.organization_id,
+            Asset.site_id == probe.site_id,
+        )
+    )
+    if asset is None:
+        raise JobValidationError("The inventory asset does not exist at this endpoint's site")
+
+    now = datetime.now(UTC)
+    start = not_before or now
+    end = expires_at or (start + timedelta(seconds=int(policy["limits"]["max_duration_seconds"])))
+    if end <= start:
+        raise JobValidationError("Job expiry must be after its start time")
+
+    job_id = uuid.uuid4()
+    workflow: list[dict[str, Any]] = [
+        {"stage": AGENT_INVENTORY_STAGE, "plugin": AGENT_INVENTORY_PLUGIN, "config": {}}
+    ]
+    limits = dict(policy["limits"])
+    envelope = build_job_envelope(
+        job_id=job_id,
+        probe=probe,
+        mode=JobMode.VULNERABILITY_ASSESSMENT,
+        targets=[AGENT_SELF_TARGET],
+        workflow=workflow,
+        limits=limits,
+        policy_version=int(policy["policy_version"]),
+        not_before=start,
+        expires_at=end,
+    )
+    signed = get_signer().sign_document(envelope)
+
+    job = ScanJob(
+        id=job_id,
+        organization_id=probe.organization_id,
+        site_id=probe.site_id,
+        probe_id=probe.id,
+        # No network_id: an agent job is not "a test of a network", so it must not
+        # take part in the one-active-job-per-network exclusion.
+        network_id=None,
+        asset_id=asset.id,
+        mode=JobMode.VULNERABILITY_ASSESSMENT,
+        status=JobStatus.QUEUED,
+        requested_targets_json=[AGENT_SELF_TARGET],
+        workflow_json=workflow,
+        limits_json=limits,
+        policy_version=int(policy["policy_version"]),
+        envelope_json=signed,
+        job_signature=signed["signature"],
+        not_before=start,
+        expires_at=end,
+        created_by=created_by,
+        # An agent reads local state as a local process; no credential is ever
+        # resolved, encrypted, or delivered for these jobs.
+        credential_protocols_json=[],
+    )
+    await _persist_job(session, job)
     return job
 
 

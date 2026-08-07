@@ -109,6 +109,32 @@ probe-build-all: ## Cross-compile the probe for linux/amd64 and linux/arm64
 	cd $(SCOUT_DIR) && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o bin/vulnascout-linux-amd64 ./cmd/vulnascout
 	cd $(SCOUT_DIR) && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o bin/vulnascout-linux-arm64 ./cmd/vulnascout
 
+# Stamp the commit and build date into every binary. Version alone is identical
+# across every build between releases, so without the commit there is no way to
+# tell from the outside which binary is actually running.
+BUILD_COMMIT := $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
+BUILD_DATE := $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
+BUILDINFO := github.com/codebooker/vulna/scout/internal/buildinfo
+AGENT_LDFLAGS := -X $(BUILDINFO).Commit=$(BUILD_COMMIT) -X $(BUILDINFO).Date=$(BUILD_DATE)
+
+.PHONY: agent-build
+agent-build: ## Build the VulnaAgent binary into scout/bin
+	cd $(SCOUT_DIR) && go build -ldflags "$(AGENT_LDFLAGS)" -o bin/vulnaagent ./cmd/vulnaagent
+
+.PHONY: agent-build-all
+agent-build-all: ## Cross-compile VulnaAgent for windows/amd64 and windows/arm64
+	cd $(SCOUT_DIR) && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -ldflags "$(AGENT_LDFLAGS)" -o bin/vulnaagent-windows-amd64.exe ./cmd/vulnaagent
+	cd $(SCOUT_DIR) && CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build -ldflags "$(AGENT_LDFLAGS)" -o bin/vulnaagent-windows-arm64.exe ./cmd/vulnaagent
+
+.PHONY: tray-build-all
+tray-build-all: ## Cross-compile the tray companion for windows/amd64 and windows/arm64
+	cd $(SCOUT_DIR) && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -ldflags "$(AGENT_LDFLAGS) -H windowsgui" -o bin/vulnatray-windows-amd64.exe ./cmd/vulnatray
+	cd $(SCOUT_DIR) && CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build -ldflags "$(AGENT_LDFLAGS) -H windowsgui" -o bin/vulnatray-windows-arm64.exe ./cmd/vulnatray
+
+.PHONY: agent-verify-windows
+agent-verify-windows: ## Compile-check every package for windows/amd64 (host-runnable proxy for CI)
+	cd $(SCOUT_DIR) && GOOS=windows GOARCH=amd64 go build ./... && GOOS=windows GOARCH=amd64 go vet ./...
+
 .PHONY: probe-test
 probe-test: ## Run probe tests and vet
 	cd $(SCOUT_DIR) && go vet ./... && go test ./...

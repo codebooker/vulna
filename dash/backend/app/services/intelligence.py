@@ -21,9 +21,10 @@ or a finding↔CVE join table can optimize it later.
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import UTC, date, datetime, timedelta
 from typing import Any, TypeVar
 
 from sqlalchemy import delete, select
@@ -398,22 +399,131 @@ async def sync_nvd(
     retries: int = 3,
     sleep: Sleep = asyncio.sleep,
 ) -> SyncSummary:
-    params = {"resultsPerPage": "2000"}
-    if settings.nvd_api_key:
-        params["apiKey"] = settings.nvd_api_key
-    return await _sync(
+    """Sync recently modified CVEs from the NVD 2.0 API.
+
+    The window matters more than it looks. Requesting a page without a date
+    filter returns the *oldest* CVEs — NVD orders by identifier — so a single
+    unfiltered page yields 1988-2000 records and nothing since, and the cache can
+    never contain a CVE anyone could plausibly be running. Correlation against
+    that cache silently finds nothing.
+
+    So this asks for a last-modified window and pages through it. The first sync
+    reaches back ``nvd_initial_window_days``; later ones resume from the previous
+    success with an overlap, because a record modified during the last run would
+    otherwise fall between two windows and never be seen. NVD caps a window at
+    120 days, so a longer gap is clamped and the next run continues from there.
+    """
+    window_end = now
+    window_start = await _nvd_window_start(session, now=now, settings=settings)
+
+    collected: list[CveData] = []
+    attempts_used = 1
+    start_index = 0
+    pages = 0
+    try:
+        while pages < settings.nvd_max_pages_per_sync:
+            params = {
+                "resultsPerPage": str(_NVD_PAGE_SIZE),
+                "startIndex": str(start_index),
+                "lastModStartDate": _nvd_timestamp(window_start),
+                "lastModEndDate": _nvd_timestamp(window_end),
+            }
+            if settings.nvd_api_key:
+                params["apiKey"] = settings.nvd_api_key
+            raw, attempts = await fetch_with_retry(
+                fetcher, settings.nvd_api_url, params=params, retries=retries, sleep=sleep
+            )
+            attempts_used = max(attempts_used, attempts)
+            collected.extend(parse_nvd(raw))
+            pages += 1
+
+            total = _nvd_total_results(raw)
+            start_index += _NVD_PAGE_SIZE
+            if total is None or start_index >= total:
+                break
+            # Without a key NVD allows 5 requests per 30s; pace so a multi-page
+            # window does not get the deployment rate-limited.
+            await sleep(_NVD_PAGE_DELAY_SECONDS if not settings.nvd_api_key else 0.0)
+
+        processed, changed, events = await ingest_nvd(session, collected, now=now)
+    except (FetchError, ValueError) as exc:
+        await _record_feed_health(
+            session,
+            FeedSource.NVD,
+            status=FeedStatus.FAILED,
+            attempts=retries + 1,
+            now=now,
+            error=str(exc),
+        )
+        await session.flush()
+        return SyncSummary(source=FeedSource.NVD, status=FeedStatus.FAILED, error=str(exc))
+
+    status = FeedStatus.OK if attempts_used == 1 else FeedStatus.DEGRADED
+    await _record_feed_health(
         session,
         FeedSource.NVD,
-        settings.nvd_api_url,
-        fetcher,
-        parse=lambda raw: parse_nvd(raw),
-        ingest=lambda parsed: ingest_nvd(session, parsed, now=now),
-        source_ts=lambda parsed: now.isoformat(),
+        status=status,
+        attempts=attempts_used,
         now=now,
-        retries=retries,
-        sleep=sleep,
-        params=params,
+        processed=processed,
+        changed=changed,
+        # Recorded as the cursor the next sync resumes from.
+        source_ts=window_end.isoformat(),
     )
+    await session.flush()
+    return SyncSummary(
+        source=FeedSource.NVD,
+        status=status,
+        attempts=attempts_used,
+        records_processed=processed,
+        records_changed=changed,
+        change_events=events,
+    )
+
+
+# NVD's maximum page size, and the documented ceiling on a last-modified window.
+_NVD_PAGE_SIZE = 2000
+_NVD_MAX_WINDOW_DAYS = 120
+# Re-fetch a little either side of the cursor: a record modified while the last
+# sync was running would otherwise fall between two windows and be missed.
+_NVD_WINDOW_OVERLAP = timedelta(minutes=5)
+_NVD_PAGE_DELAY_SECONDS = 6.0
+
+
+def _nvd_timestamp(value: datetime) -> str:
+    """NVD wants an ISO-8601 timestamp with a colon-separated UTC offset.
+
+    ``%z`` renders "+0000", which the API rejects with a 404 rather than a
+    validation error — so the offset is written out explicitly.
+    """
+    return value.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.000+00:00")
+
+
+def _nvd_total_results(raw: bytes | str) -> int | None:
+    """The advertised result count, used to decide whether another page exists."""
+    try:
+        doc = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    total = doc.get("totalResults") if isinstance(doc, dict) else None
+    return total if isinstance(total, int) else None
+
+
+async def _nvd_window_start(
+    session: AsyncSession, *, now: datetime, settings: Settings
+) -> datetime:
+    """Where this sync should resume from, clamped to NVD's window limit."""
+    health = await session.scalar(
+        select(FeedHealth).where(FeedHealth.source == FeedSource.NVD)
+    )
+    earliest = now - timedelta(days=_NVD_MAX_WINDOW_DAYS)
+    if health is None or health.last_success_at is None:
+        return max(earliest, now - timedelta(days=settings.nvd_initial_window_days))
+    previous = health.last_success_at
+    if previous.tzinfo is None:
+        previous = previous.replace(tzinfo=UTC)
+    # A long outage is clamped rather than refused; the next run picks up the rest.
+    return max(earliest, previous - _NVD_WINDOW_OVERLAP)
 
 
 async def sync_kev(

@@ -6,10 +6,10 @@ how to test them, and how to recover when something is wrong. The in-app
 **Networking & access** assistant validates a configuration and can *Test from
 this browser*.
 
-> **Application TLS is separate from VulnaScout mutual TLS.** The browser-facing
-> certificate (below) is unrelated to the internal CA that signs Scout client
-> certificates. Changing the browser certificate or URL never invalidates an
-> enrolled Scout's identity.
+> **Application TLS is separate from probe mutual TLS.** The browser-facing
+> certificate (below) is unrelated to the internal CA that signs client
+> certificates for VulnaScout and VulnaAgent. Changing the browser certificate or
+> URL never invalidates an enrolled Scout's or agent's identity.
 
 ## No default exposure
 
@@ -27,6 +27,15 @@ publish them.
 | **Public DNS + automatic TLS** | Internet-reachable name | public FQDN | your email (ACME) | Let's Encrypt via the bundled proxy. **Read the public-access warning below.** |
 | **Existing reverse proxy** | You run nginx/Traefik | your FQDN | (your proxy) | Use the generated snippet and set `VULNA_TRUSTED_PROXIES`. |
 | **Manual certificate** | Corporate/internal CA | your FQDN | your cert/key on the proxy | Provide the cert/key to the proxy out-of-band; **never paste keys into Vulna.** |
+
+Every mode above describes the **browser** path. Probes — remote Scouts and
+Windows agents alike — do not use it. They connect outbound to the dedicated
+mutual-TLS listener on **`:8443`**, so an endpoint's server address is
+`https://<host>:8443`, not `https://<host>`. Pointing an endpoint at `:443` is
+the single most common setup mistake: that listener serves the browser UI, has no
+client authentication, and strips the client-certificate header, so enrollment
+fails in a way that looks like a certificate problem. Publish 8443 and allow it
+outbound from your endpoints; no inbound port is needed on the endpoint itself.
 
 ## Trusted proxies (anti-spoofing)
 
@@ -71,3 +80,15 @@ forwarded scheme).
 `VULNA_*` values to set) plus rollback values. The prior URL keeps working until
 you apply the plan and restart, so the change is reversible. Enrolled Scouts keep
 their identity; update a Scout's `--server` only if the hostname changed.
+
+Enrolled VulnaAgent endpoints keep their identity too, and need the same
+treatment when the hostname changes — but there is no `-server` flag to edit,
+because the service is registered without one. It reads the address it enrolled
+against from `server_url` in `%ProgramData%\Vulna\agent\state.json`.
+Re-running the MSI does not change it: enrollment runs only on a first install,
+so an upgrade leaves the stored address alone. Point an installed agent at a new
+hostname by setting the machine-wide environment variable
+`VULNAAGENT_SERVER_URL` (it takes precedence over the stored value) or by editing
+`state.json`, then restarting the `VulnaAgent` service. Do not uninstall and
+reinstall to change a hostname — the state directory survives uninstall, and a
+fresh enrollment would mint a second endpoint identity for the same machine.

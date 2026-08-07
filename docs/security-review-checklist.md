@@ -78,10 +78,34 @@ directly. See also [`threat-model.md`](threat-model.md) and
 - [ ] Caddy terminates mTLS with `client_auth mode require_and_verify` and a trust pool of the internal CA; `mode request` is not used (`deploy/Caddyfile`, ADR 0003 live validation).
 - [ ] The client-cert fingerprint header is injected by the proxy with a lone `header_up` set (delete+set drops it); the API trusts it only from the proxy and never exposes the API port publicly.
 - [ ] The fingerprint format matches what the API stores (validated live: lowercase-hex SHA-256 of the cert DER).
+- [ ] Windows agents cross this same boundary and get no shortcut: they connect outbound to the `:8443` mTLS listener with a client certificate from the internal CA, and no inbound port is opened on the endpoint.
 
 ## Signed jobs, policy, and scope
 - [ ] Job envelopes and local policies are Ed25519-signed; probes reject unsigned/altered/expired (`scout/internal/policy`, cross-language vectors).
-- [ ] Each probe independently enforces its signed scope (approved CIDRs) and refuses out-of-scope targets/redirects — defense in depth beyond the server check.
+- [ ] Each probe independently enforces the scope its signed policy grants and
+  refuses anything outside it — defense in depth beyond the server check. For a
+  Scout that is `target_mode: cidr` and its approved CIDRs, including out-of-scope
+  redirects and DNS resolutions; for a VulnaAgent it is `target_mode: self` with
+  an empty CIDR list, which permits loopback and nothing else. A checklist item
+  written only in terms of approved CIDRs cannot be answered for an agent, whose
+  correct CIDR list is empty.
+- [ ] A VulnaAgent refuses a network scan job outright rather than scanning an
+  empty scope, holds no network binding, and permits exactly one plugin
+  (`windows_inventory`) from its signed policy (`app/services/policy.py`,
+  `app/services/jobs.py`).
+- [ ] Agent enrollment requests issue nothing before a decision: the submit and
+  poll endpoints are unauthenticated by necessity, the verification code is
+  derived from the CSR public key so approval certifies that exact key, the
+  self-reported hostname is never treated as evidence, and denial discards the key
+  material (`app/api/v1/probes.py`).
+- [ ] Approving an enrollment request is a privileged action: site-scoped
+  `scouts.manage` plus interactive step-up, audited with the verification code.
+  Pending requests are capped per site and expire, so the queue cannot be flooded
+  or left indefinitely open.
+- [ ] The agent's tray status file is read-only to the companion, carries no token
+  or credential, bounds its error text, and is written atomically; the LocalSystem
+  service consumes nothing the logged-in user can write
+  (`scout/internal/hostagent/status.go`).
 
 ## Scanner safety
 - [ ] No free-form command strings; every adapter uses allowlisted, typed arguments (`scout/internal/scanners/*`).

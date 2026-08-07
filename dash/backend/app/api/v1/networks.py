@@ -22,6 +22,7 @@ from app.api.context import RequestContext, get_request_context
 from app.auth.dependencies import CurrentUser, require_permission
 from app.auth.site_scope import get_accessible_site, site_scope_clause
 from app.db.session import get_session
+from app.models.enums import ProbeKind
 from app.models.network import Network, NetworkScout
 from app.models.network_scope import NetworkScope
 from app.models.probe import Probe
@@ -74,6 +75,13 @@ async def _require_owned_probe(
     )
     if probe is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Scout not found")
+    if probe.kind is ProbeKind.AGENT:
+        # Binding is what grants network scope. Refusing it here is the third
+        # independent layer, alongside the enrollment guard and scout selection.
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="A VulnaAgent is scoped to its own host and cannot be bound to a network",
+        )
     return probe
 
 

@@ -33,11 +33,22 @@ from app.models.probe import Probe
 from app.models.scan_job import ScanJob
 from app.models.user import User
 from app.schemas.common import Page
-from app.schemas.job import JobCreate, JobDiagnosticsRead, JobFailureLogEntry, JobRead
+from app.schemas.job import (
+    AgentInventoryJobCreate,
+    JobCreate,
+    JobDiagnosticsRead,
+    JobFailureLogEntry,
+    JobRead,
+)
 from app.services import authorization, reaper
 from app.services.audit import record_audit
 from app.services.demo import is_demo_mode
-from app.services.jobs import JobValidationError, create_scan_job
+from app.services.jobs import (
+    JobValidationError,
+    create_agent_inventory_job,
+    create_scan_job,
+    resolve_agent_asset,
+)
 
 router = APIRouter(
     prefix="/jobs",
@@ -122,6 +133,109 @@ async def create_authenticated_job(
             detail="authenticated_protocols is required",
         )
     return await _create_job_impl(payload, operator, session, settings, context)
+
+
+@router.post(
+    "/agent-inventory",
+    response_model=JobRead,
+    status_code=status.HTTP_201_CREATED,
+    summary="Create a local inventory job for a VulnaAgent",
+)
+async def create_agent_inventory(
+    payload: AgentInventoryJobCreate,
+    operator: Annotated[User, Depends(_require_job_creator)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    context: Annotated[RequestContext, Depends(get_request_context)],
+) -> JobRead:
+    """Ask an agent to inventory the host it runs on.
+
+    Separate from the scan endpoints because the request is different in kind:
+    there is no target to choose and no scope to validate. The agent's own asset is
+    resolved here rather than supplied, since on a freshly imaged machine no
+    discovery has ever seen it and there would be nothing for an operator to name.
+    """
+    # The same gates every other job-creation route applies. An inventory job is
+    # cheaper than a scan but it still reaches a real endpoint and still produces
+    # findings, so it does not get a lighter set of checks.
+    org = await session.get(Organization, operator.organization_id)
+    if org is not None and is_demo_mode(org):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                "Demo mode is read-only and cannot run real jobs. Disable demo mode "
+                "in Settings to assess real endpoints."
+            ),
+        )
+
+    probe = await session.get(Probe, payload.probe_id)
+    if probe is None or probe.organization_id != operator.organization_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Endpoint not found")
+    await require_site_access(
+        session,
+        operator,
+        probe.site_id,
+        not_found_detail="Endpoint not found",
+        permission_key="jobs.create",
+    )
+    # jobs.create alone is not enough: a pentest approver holds it so it can request
+    # an active web assessment, but is deliberately not allowed to create ordinary
+    # work. Dispatching inventory is ordinary work.
+    if not await authorization.has_permission(
+        session,
+        operator,
+        "jobs.manage",
+        scope_type=GrantScopeType.SITE,
+        scope_id=probe.site_id,
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Creating jobs requires the operator or administrator role",
+        )
+    if probe.status != ProbeStatus.ENROLLED:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "The endpoint must be enrolled and approved to receive jobs "
+                f"(is '{probe.status.value}')"
+            ),
+        )
+
+    now = datetime.now(UTC)
+    try:
+        asset = await resolve_agent_asset(session, probe, now=now)
+        job = await create_agent_inventory_job(
+            session,
+            probe,
+            settings,
+            asset_id=asset.id,
+            # Matches every other job path: a non-user principal records no actor.
+            created_by=authorization.user_actor_id(operator),
+        )
+    except JobValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
+        ) from exc
+
+    record_audit(
+        session,
+        action="job.created",
+        actor=operator,
+        organization_id=operator.organization_id,
+        target_type="scan_job",
+        target_id=job.id,
+        source_ip=context.source_ip,
+        user_agent=context.user_agent,
+        request_id=context.request_id,
+        metadata={
+            "probe_id": str(probe.id),
+            "probe_kind": probe.kind.value,
+            "mode": job.mode.value,
+            "targets": job.requested_targets_json,
+            "asset_id": str(job.asset_id) if job.asset_id else None,
+        },
+    )
+    return JobRead.model_validate(job)
 
 
 async def _create_job_impl(

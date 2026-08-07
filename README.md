@@ -52,9 +52,12 @@ release information.
   review, web assessment, and separately approved controlled-pentest workflows.
 - **Distributed scanning:** a bundled local Scout, remote VulnaScout appliances,
   or scanner-free VulnaRelay endpoints for networks reached through a tunnel.
+- **Endpoint coverage:** VulnaAgent inventories a Windows PC from the inside,
+  reaching software a network scan cannot see when the host firewall is closed.
 - **Inventory:** active discovery, read-only SSH and WinRM software inventory,
-  passive-source connectors, reversible reconciliation, tags, dynamic groups,
-  ownership, and change history.
+  local Windows software and kernel-mode driver inventory, passive-source
+  connectors, reversible reconciliation, tags, dynamic groups, ownership, and
+  change history.
 - **Risk and remediation:** NVD, CISA KEV, and EPSS enrichment; explainable risk
   scoring; finding decisions; remediation units; verification scans; SLAs; and
   optional ticket synchronization.
@@ -82,6 +85,15 @@ local Scout.
 | **Central appliance only** | The bundled local Scout reaches the local network    | On the central appliance              | Networks directly reachable from the appliance              |
 | **Appliance + VulnaScout** | A remote Scout assesses its assigned site            | On the remote Scout                   | Most branch offices, client sites, and segmented networks   |
 | **Appliance + VulnaRelay** | A remote Relay provides a scope-controlled tunnel    | On the appliance, through the tunnel  | Constrained sites where scanners should not run at the edge |
+| **Appliance + VulnaAgent** | A Windows agent inventories only its own host        | Nothing scans; the agent reports only | PCs and laptops, especially ones a network scan never sees  |
+
+The first three rows are about network reachability. VulnaAgent is not: it is
+added because some things are only visible from inside a host. A PC with its
+firewall closed answers nothing on the network while still running a vulnerable
+browser or an unpatched driver. An agent reports what is installed; it does not
+report what is exposed, so it complements network assessment rather than
+replacing it. Windows support is pre-release — see the
+[support matrix](docs/support-matrix.md).
 
 You do **not** need to install a separate endpoint to scan a network reachable
 from the central appliance. Its local Scout enrolls automatically, but starts
@@ -119,6 +131,11 @@ explains these communication paths in more detail.
 - `amd64` or `arm64` architecture
 - Available TCP ports 80, 443, and 8443
 - Available UDP port 51820 when VulnaRelay is enabled
+
+Remote endpoints — Scouts, Relays, and Windows agents — connect outbound to the
+mutual-TLS listener on port **8443**, not 443. Pointing an endpoint at 443 is the
+most common setup mistake, and it fails in a way that looks like a certificate
+problem rather than a port problem.
 
 The installer runs preflight automatically. If you downloaded the CLI separately,
 you can run the same read-only check first to identify missing dependencies, port
@@ -174,8 +191,9 @@ and first-run details.
 | Component       | Responsibility                                                                 |
 | --------------- | ------------------------------------------------------------------------------ |
 | **VulnaDash**   | Web interface, API, scheduling, findings, reporting, and central orchestration |
-| **VulnaScout**  | Scope-enforcing assessment agent that runs scanner plugins locally             |
+| **VulnaScout**  | Scope-enforcing network assessment probe that runs scanner plugins locally     |
 | **VulnaRelay**  | Scanner-free remote tunnel for centrally executed scans                        |
+| **VulnaAgent**  | Self-scoped Windows endpoint agent that inventories only its own host          |
 | **VulnaWatch**  | NVD, CISA KEV, EPSS, and advisory intelligence synchronization                 |
 | **VulnaVerify** | Remediation workflow, targeted rescanning, and resolution tracking             |
 | **VulnaForge**  | Scanner plugin SDK, adapter manifests, and parser contracts                    |
@@ -187,7 +205,7 @@ and first-run details.
 ```text
 vulna/
 ├── dash/        # FastAPI backend and React/TypeScript frontend
-├── scout/       # VulnaScout and VulnaRelay Go agents
+├── scout/       # VulnaScout, VulnaRelay, and VulnaAgent Go endpoints
 ├── cli/         # Installer and administration CLI
 ├── watch/       # Vulnerability intelligence workers
 ├── verify/      # Remediation and correlation logic
@@ -219,6 +237,9 @@ Common commands:
 make backend-dev       # Run the FastAPI backend with reload
 make frontend-dev      # Run the Vite development server
 make probe-build       # Build VulnaScout
+make agent-build-all   # Cross-compile VulnaAgent for Windows (amd64 and arm64)
+make tray-build-all    # Cross-compile the Windows tray companion
+make agent-verify-windows  # Compile-check every package for windows/amd64
 make test              # Run backend, frontend, Scout, and CLI tests
 make lint              # Run formatters, linters, type checks, and Go vet
 ```

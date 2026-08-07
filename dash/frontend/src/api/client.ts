@@ -83,7 +83,12 @@ import type { Relay, RelayEnrollment } from '../types/relay';
 import type { Finding, Page as FindingPage } from '../types/finding';
 import type { BrowserTest, NetworkStatus, ValidateResult } from '../types/networking';
 import type { Preset, PresetPreview } from '../types/presets';
-import type { EnrollmentCommand } from '../types/remote';
+import type {
+  EnrollmentCommand,
+  EnrollmentTokenRequest,
+  EnrollmentRequestSummary,
+  EnrollmentTokenSummary,
+} from '../types/remote';
 import type { Report } from '../types/report';
 import type { HealthResponse } from '../types/system';
 import type { UpdateCenter } from '../types/update';
@@ -1922,13 +1927,74 @@ export const api = {
     });
   },
 
-  // --- Add VulnaScout (remote enrollment) ---
-  addScout(token: string, siteId: string, probeName = 'remote-scout'): Promise<EnrollmentCommand> {
+  // --- Add an endpoint (remote enrollment) ---
+  addScout(
+    token: string,
+    siteId: string,
+    options: Partial<Omit<EnrollmentTokenRequest, 'site_id'>> = {},
+  ): Promise<EnrollmentCommand> {
+    const {
+      probe_name: probeName = 'remote-scout',
+      probe_kind: probeKind = 'scout',
+      ttl = '15m',
+      // Undefined means "not specified" and defaults to single use; an explicit
+      // null is what requests unlimited reuse, so the two cannot be conflated.
+      max_enrollments: maxEnrollments = 1,
+    } = options;
     return request<EnrollmentCommand>('/api/v1/probes/enrollment-command', {
       method: 'POST',
       token,
-      body: { site_id: siteId, probe_name: probeName },
+      body: {
+        site_id: siteId,
+        probe_name: probeName,
+        probe_kind: probeKind,
+        ttl,
+        max_enrollments: maxEnrollments,
+      },
     });
+  },
+  listEnrollmentTokens(
+    token: string,
+    params: { siteId?: string; activeOnly?: boolean } = {},
+  ): Promise<Page<EnrollmentTokenSummary>> {
+    const query = new URLSearchParams();
+    if (params.siteId) query.set('site_id', params.siteId);
+    if (params.activeOnly) query.set('active_only', 'true');
+    const suffix = query.size > 0 ? `?${query.toString()}` : '';
+    return request<Page<EnrollmentTokenSummary>>(`/api/v1/probes/enrollment-tokens${suffix}`, {
+      token,
+    });
+  },
+  revokeEnrollmentToken(token: string, tokenId: string): Promise<EnrollmentTokenSummary> {
+    return request<EnrollmentTokenSummary>(`/api/v1/probes/enrollment-tokens/${tokenId}/revoke`, {
+      method: 'POST',
+      token,
+    });
+  },
+
+  // --- Interactive enrolment: machines asking to be admitted ---
+  listEnrollmentRequests(
+    token: string,
+    params: { siteId?: string } = {},
+  ): Promise<Page<EnrollmentRequestSummary>> {
+    const query = new URLSearchParams();
+    if (params.siteId) query.set('site_id', params.siteId);
+    const suffix = query.size > 0 ? `?${query.toString()}` : '';
+    return request<Page<EnrollmentRequestSummary>>(`/api/v1/probes/enrollment-requests${suffix}`, {
+      token,
+    });
+  },
+  approveEnrollmentRequest(token: string, requestId: string): Promise<EnrollmentRequestSummary> {
+    return request<EnrollmentRequestSummary>(
+      `/api/v1/probes/enrollment-requests/${requestId}/approve`,
+      { method: 'POST', token },
+    );
+  },
+  denyEnrollmentRequest(token: string, requestId: string): Promise<EnrollmentRequestSummary> {
+    return request<EnrollmentRequestSummary>(
+      `/api/v1/probes/enrollment-requests/${requestId}/deny`,
+      { method: 'POST', token },
+    );
   },
 };
 

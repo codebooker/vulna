@@ -1,4 +1,4 @@
-# Deploying VulnaScout and VulnaRelay endpoints
+# Deploying VulnaScout, VulnaRelay, and VulnaAgent endpoints
 
 > If the central appliance can reach the target network, stop here and use its
 > bundled local Scout. See
@@ -8,20 +8,35 @@
 
 ## Choose the endpoint role
 
-| | VulnaScout | VulnaRelay |
-|---|---|---|
-| Remote host runs | Scanner agent and approved scanner stages | WireGuard tunnel agent; no scanners |
-| Scanners run | At the remote site | On the central appliance |
-| Scope boundary | Signed policy enforced locally and centrally | Central egress policy plus Relay routing rules |
-| Remote requirements | Linux `amd64`/`arm64` and resources for the selected scanners | Linux `amd64`/`arm64`, WireGuard, IP forwarding, and `iptables` |
-| Recommended for | Most offices, sites, and network segments | Constrained sites or central-scan policies |
+| | VulnaScout | VulnaRelay | VulnaAgent |
+|---|---|---|---|
+| Remote host runs | Scanner agent and approved scanner stages | WireGuard tunnel agent; no scanners | Inventory service for its own host only; no scanners |
+| Scanners run | At the remote site | On the central appliance | Nowhere; the Agent ships none |
+| Scope boundary | Signed policy enforced locally and centrally | Central egress policy plus Relay routing rules | Signed policy with `target_mode: "self"`: no CIDRs, loopback only |
+| Remote requirements | Linux `amd64`/`arm64` and resources for the selected scanners | Linux `amd64`/`arm64`, WireGuard, IP forwarding, and `iptables` | Windows 10/11 or Server 2019+, `amd64`/`arm64`, rights to install a service |
+| Recommended for | Most offices, sites, and network segments | Constrained sites or central-scan policies | Windows laptops and servers, including ones frequently off the network |
 
 Prefer VulnaScout whenever the site can run it. Choose VulnaRelay deliberately
 when a scanner-free endpoint is the requirement; read its
 [security model and tradeoffs](relay.md) before enabling it.
 
-Both endpoint types are linked to the appliance by a short-lived, single-use
-enrollment token generated for a specific site. Enrollment issues an mTLS
+VulnaAgent is not an alternative to either. It assesses exactly one host and holds
+no network scope, so a site that needs network coverage still needs a Scout or a
+Relay; the Agent covers the hosts a network scan reaches poorly or not at all.
+
+All three endpoint types can be linked to the appliance by an enrollment token
+generated for a specific site, which also fixes the probe kind. A token's lifetime
+is `15m`, `8h`, or `unlimited`, and its reuse is bounded by `max_enrollments`,
+which may itself be unlimited — a fleet rollout means one token redeemed by many
+hosts. A single-use, short-lived token is still the default and the right shape for
+a Scout or Relay install. An unlimited token is bounded by revocation rather than
+by the clock, so revoke it when the rollout finishes or if it is suspected of
+leaking; expiry and revocation are checked independently, and either one alone is
+disqualifying.
+
+A token is no longer the only path. A Windows endpoint can instead submit a request
+that an administrator approves in VulnaDash — see
+[Add a Windows agent](#add-a-windows-agent). Either way, enrollment issues an mTLS
 identity. It does **not** authorize a target range.
 
 ## Add a remote Scout
@@ -199,3 +214,83 @@ managed scope.
 
 See [VulnaRelay](relay.md) for detailed routing, central-scanner behavior, scope
 rules, recovery, and revocation.
+
+## Add a Windows agent
+
+> Windows support is pre-release. The MSI is built only on Windows with the WiX
+> toolset and has not yet been produced end to end, so treat a first install as
+> unverified until it has installed, enrolled, reported inventory, and uninstalled
+> cleanly on a real image.
+
+VulnaAgent installs from one package, `VulnaAgent-<version>-amd64.msi`, which
+serves both enrollment paths. It installs the `VulnaAgent` service (LocalSystem,
+automatic start) and `vulnatray.exe`, which runs in each user's session at logon.
+No token is embedded in the package, so a single staged copy can be reused across a
+fleet.
+
+### Unattended, with a token
+
+Mint an agent-kind token in VulnaDash with a lifetime and reuse cap that match the
+rollout, then deploy the package through Group Policy, Intune, or any other
+software distribution. `/qn` skips the wizard entirely and the properties are
+passed as MSI properties:
+
+```powershell
+msiexec /i VulnaAgent-0.1.0-amd64.msi /qn `
+  SERVER_URL=https://vulna.example.com `
+  ENROLL_TOKEN=replace-with-the-minted-token
+```
+
+A token short-circuits the approval queue, which is the point at fleet scale: an
+administrator asked to approve several hundred machines individually would approve
+them all without looking, and the queue would be worse than useless. Revoke the
+token once the rollout reports complete.
+
+`ENROLL_TOKEN` is optional. Omitting it installs the service without enrolling,
+which is the right choice when the software is distributed separately from the
+decision to admit the machine.
+
+### Interactive, by request and approval
+
+Running the MSI by hand asks for two things: the address of VulnaDash and the site
+code this PC belongs to. Neither is a secret. The installer submits a request to
+join and then **finishes without waiting** for a decision. Blocking a progress bar
+until somebody in another room opens a browser would look like a hang, and a
+machine shut down mid-decision would never learn the answer, so the service does
+the waiting instead and resumes it across reboots.
+
+1. The PC appears in VulnaDash under **Appliances → Add an endpoint → Awaiting
+   approval**.
+2. The Vulna icon in the notification area shows a verification code, for example
+   `96BC-4F3E`.
+3. An administrator matches that code against the pending entry and approves it.
+4. The agent finishes setup on its own, within a few seconds.
+
+That code is the security of this path, not decoration. It is derived from the
+public key inside the certificate-signing request this PC generated locally, and it
+is that key the issued certificate binds, so an administrator who matches it knows
+exactly which key they are certifying. Someone else submitting a request cannot
+produce the same code without the same key — which is why the self-reported
+hostname shown beside it is treated as a hint and never as evidence.
+
+This path is off until a site enables it (`allow_open_enrollment`), so it does not
+exist on a site that has not asked for it.
+
+### After enrollment
+
+Enrolling authorizes nothing by itself. The endpoint's signed policy permits only
+local inventory of its own host: zero CIDRs, no scanner, no child processes,
+loopback only. There is no network scope to approve as there is for a Scout, and a
+network scan job dispatched to an Agent is refused rather than narrowed. VulnaDash
+requests inventory on a fleet-wide cadence — every 720 minutes by default — and on
+demand.
+
+The agent connects outbound to the appliance's mTLS listener on TCP `8443`; no
+inbound management port is opened on the endpoint. Enrollment material, cached
+policy, the result queue, `status.json`, and any pending request live in
+`%ProgramData%\Vulna\agent`; binaries live in `%ProgramFiles%\Vulna\Agent`.
+Uninstalling leaves the state directory alone, because removing the software from a
+machine is not the same as retiring the endpoint — revoke the endpoint centrally
+first if the machine is being decommissioned, then remove the directory by hand.
+
+See [VulnaAgent](agent.md) for the full endpoint reference.

@@ -12,7 +12,7 @@ import uuid
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.enums import JobStatus, ProbeStatus
+from app.models.enums import JobStatus, ProbeKind, ProbeStatus
 from app.models.network import Network, NetworkScout
 from app.models.network_scope import NetworkScope
 from app.models.probe import Probe
@@ -89,7 +89,16 @@ async def bind_all_site_probes(
 
 async def bind_probe_to_default_network(session: AsyncSession, probe: Probe) -> None:
     """Bind a probe to its site's default network if one exists (called on enroll),
-    so ranges added to the site reach a later-enrolled probe."""
+    so ranges added to the site reach a later-enrolled probe.
+
+    A VulnaAgent is never bound. Binding is what grants network scope, and an
+    agent's authority is its own host only — auto-binding a fleet of agents to a
+    site's default network would silently authorize every one of them to scan
+    every range in that site. The guard lives here rather than at the call site so
+    no future caller can reintroduce that.
+    """
+    if probe.kind is ProbeKind.AGENT:
+        return
     net = (
         await session.execute(
             select(Network).where(
@@ -112,7 +121,13 @@ async def bind_probe_to_default_network(session: AsyncSession, probe: Probe) -> 
 
 async def select_network_scout(session: AsyncSession, network_id: uuid.UUID) -> Probe | None:
     """Return an enrolled scout bound to the network — the primary if present,
-    otherwise the earliest-bound — or ``None`` if none is available."""
+    otherwise the earliest-bound — or ``None`` if none is available.
+
+    Agent-kind endpoints are excluded from selection outright. They should never
+    hold a binding in the first place, so this is the second of two independent
+    layers: even a binding created by hand or by a future code path cannot cause
+    an agent to be dispatched a network scan.
+    """
     rows = (
         await session.execute(
             select(Probe, NetworkScout.is_primary)
@@ -120,6 +135,7 @@ async def select_network_scout(session: AsyncSession, network_id: uuid.UUID) -> 
             .where(
                 NetworkScout.network_id == network_id,
                 Probe.status == ProbeStatus.ENROLLED,
+                Probe.kind == ProbeKind.SCOUT,
             )
             .order_by(NetworkScout.is_primary.desc(), Probe.created_at.asc())
         )

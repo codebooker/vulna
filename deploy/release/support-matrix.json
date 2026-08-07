@@ -2,11 +2,15 @@
   "$id": "https://vulna.dev/schemas/support-matrix.json",
   "title": "Vulna Support Matrix",
   "description": "The environments Vulna is tested on and supports. Deliberately limited to what the project can test continuously.",
-  "version": "2",
+  "version": "3",
   "linux_distributions": [
     { "name": "Ubuntu", "versions": ["22.04 LTS", "24.04 LTS"], "tier": "official" },
     { "name": "Debian", "versions": ["12"], "tier": "official" },
     { "name": "Fedora", "versions": ["40"], "tier": "community" }
+  ],
+  "agent_platforms": [
+    { "name": "Windows 10 / 11", "versions": ["current servicing channels"], "architectures": ["amd64", "arm64"], "tier": "pre-release" },
+    { "name": "Windows Server", "versions": ["2019", "2022"], "architectures": ["amd64"], "tier": "pre-release" }
   ],
   "container_runtime": {
     "docker_engine_min": "24.0",
@@ -16,9 +20,11 @@
   "architectures": ["amd64", "arm64"],
   "endpoint_support": {
     "native_scout_relay_hosts": ["Linux amd64", "Linux arm64"],
-    "native_windows_service": false,
+    "native_windows_service": true,
+    "native_windows_service_note": "VulnaAgent only: a self-scoped inventory service running as LocalSystem plus a user-session tray companion, shipped as an MSI. Pre-release. There is no native Windows Scout or Relay service and none is planned.",
+    "native_windows_scout_relay_service": false,
     "native_macos_service": false,
-    "windows_inventory": "Remote read-only WinRM collection from an eligible Linux Scout",
+    "windows_inventory": "Locally by VulnaAgent (no stored credential; installed software, kernel-mode drivers, and OS build), or remote read-only WinRM collection from an eligible Linux Scout (software only)",
     "relay_scope": "IPv4",
     "relay_runtime": ["WireGuard", "iproute2", "iptables", "IP forwarding"]
   },
@@ -35,13 +41,14 @@
   ],
   "compatibility": {
     "dashboard_scout_skew": "A VulnaScout must be within one minor version of VulnaDash.",
+    "dashboard_agent_skew": "A VulnaAgent must be within one minor version of VulnaDash, the same rule as a Scout.",
     "policy": "Signed job/policy formats are versioned; a Scout verifies before running."
   },
   "scanners": [
     { "name": "nmap", "min_version": "7.80" },
     { "name": "nuclei", "min_version": "3.0" },
     { "name": "testssl.sh", "min_version": "3.0" },
-    { "name": "OWASP ZAP", "min_version": "2.14" }
+    { "name": "OWASP ZAP", "min_version": "2.17" }
   ],
   "release_channels": [
     { "channel": "stable", "cadence": "minor releases", "support_period": "current + one prior minor" },

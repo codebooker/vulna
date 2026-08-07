@@ -9,6 +9,7 @@ These exercise the Phase 7 acceptance criteria against the database:
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 
 import pytest
@@ -28,6 +29,7 @@ from app.models.finding import Finding
 from app.models.organization import Organization
 from app.models.site import Site
 from app.services import intelligence as intel
+from app.services.intelligence import sync_nvd
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -189,3 +191,126 @@ async def test_sync_retries_then_degrades(
 
     fh = await db_session.get(FeedHealth, FeedSource.KEV)
     assert fh is not None and fh.status == FeedStatus.DEGRADED and fh.last_success_at is not None
+
+
+# ---------------------------------------------------------------------------
+# NVD window (regression: an unfiltered page returns the OLDEST CVEs)
+# ---------------------------------------------------------------------------
+
+
+def _nvd_page(cve_id: str, total: int) -> bytes:
+    return json.dumps(
+        {
+            "totalResults": total,
+            "vulnerabilities": [
+                {
+                    "cve": {
+                        "id": cve_id,
+                        "published": "2026-01-01T00:00:00.000",
+                        "lastModified": "2026-01-02T00:00:00.000",
+                        "descriptions": [{"lang": "en", "value": "d"}],
+                        "configurations": [],
+                        "references": [],
+                    }
+                }
+            ],
+        }
+    ).encode()
+
+
+async def test_nvd_sync_requests_a_recent_window_not_the_oldest_page(
+    db_session: AsyncSession,
+) -> None:
+    """Without a date filter NVD returns 1988-era CVEs and nothing modern.
+
+    That silently makes the whole CVE cache — and every correlation built on it —
+    useless, so the request must be bounded by a last-modified window.
+    """
+    seen: list[dict[str, str]] = []
+
+    class _Recorder:
+        async def fetch(self, url: str, *, params: object = None) -> bytes:
+            seen.append(dict(params or {}))  # type: ignore[arg-type]
+            return _nvd_page("CVE-2026-0001", 1)
+
+    fetcher = _Recorder()
+
+    now = datetime(2026, 6, 1, tzinfo=UTC)
+    result = await sync_nvd(db_session, fetcher, settings=get_settings(), now=now, sleep=_no_sleep)
+
+    assert result.status is FeedStatus.OK
+    assert len(seen) == 1
+    assert "lastModStartDate" in seen[0] and "lastModEndDate" in seen[0]
+    assert seen[0]["startIndex"] == "0"
+    # The window must end at "now" and start before it.
+    assert seen[0]["lastModStartDate"] < seen[0]["lastModEndDate"]
+
+
+async def test_nvd_sync_pages_until_the_advertised_total_is_consumed(
+    db_session: AsyncSession,
+) -> None:
+    indexes: list[str] = []
+
+    class _Pager:
+        async def fetch(self, url: str, *, params: object = None) -> bytes:
+            index = dict(params or {})["startIndex"]  # type: ignore[arg-type]
+            indexes.append(index)
+            return _nvd_page(f"CVE-2026-{int(index) // 2000:04d}", 4500)
+
+    fetcher = _Pager()
+
+    now = datetime(2026, 6, 1, tzinfo=UTC)
+    await sync_nvd(db_session, fetcher, settings=get_settings(), now=now, sleep=_no_sleep)
+
+    # 4500 results at 2000 per page is three requests, then it stops.
+    assert indexes == ["0", "2000", "4000"]
+
+
+async def test_nvd_sync_resumes_from_the_previous_success(
+    db_session: AsyncSession,
+) -> None:
+    """A second run must not re-request the whole window from scratch."""
+    windows: list[str] = []
+
+    class _WindowRecorder:
+        async def fetch(self, url: str, *, params: object = None) -> bytes:
+            windows.append(dict(params or {})["lastModStartDate"])  # type: ignore[arg-type]
+            return _nvd_page("CVE-2026-0002", 1)
+
+    fetcher = _WindowRecorder()
+
+    settings = get_settings()
+    first = datetime(2026, 6, 1, tzinfo=UTC)
+    await sync_nvd(db_session, fetcher, settings=settings, now=first, sleep=_no_sleep)
+    second = datetime(2026, 6, 2, tzinfo=UTC)
+    await sync_nvd(db_session, fetcher, settings=settings, now=second, sleep=_no_sleep)
+
+    assert len(windows) == 2
+    # The second window resumes near the first run rather than repeating the
+    # initial reach-back, and starts slightly *before* it: the overlap is what
+    # stops a record modified mid-run falling between two windows.
+    assert windows[1] > windows[0]
+    assert windows[1].startswith("2026-05-31T23:5"), windows[1]
+
+
+async def test_nvd_sync_clamps_a_window_longer_than_nvd_allows(
+    db_session: AsyncSession,
+) -> None:
+    """NVD refuses a range over 120 days, so a long outage must be clamped."""
+    windows: list[str] = []
+
+    class _ClampRecorder:
+        async def fetch(self, url: str, *, params: object = None) -> bytes:
+            windows.append(dict(params or {})["lastModStartDate"])  # type: ignore[arg-type]
+            return _nvd_page("CVE-2026-0003", 1)
+
+    fetcher = _ClampRecorder()
+
+    health = FeedHealth(source=FeedSource.NVD, last_success_at=datetime(2020, 1, 1, tzinfo=UTC))
+    db_session.add(health)
+    await db_session.flush()
+
+    now = datetime(2026, 6, 1, tzinfo=UTC)
+    await sync_nvd(db_session, fetcher, settings=get_settings(), now=now, sleep=_no_sleep)
+
+    assert windows[0] >= "2026-02-01", "a six-year gap must be clamped to the 120-day limit"

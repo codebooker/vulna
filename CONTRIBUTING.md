@@ -35,6 +35,24 @@ make lint       # run all linters / type checks
 Component-specific commands live in the `Makefile` (`make backend-test`,
 `make frontend-test`, `make probe-test`, etc.).
 
+VulnaAgent and its tray companion build with `make agent-build` (host binary),
+`make agent-build-all`, and `make tray-build-all` (windows/amd64 and
+windows/arm64).
+
+You do not need Windows to work on the agent. Go cross-compiles, so on Linux or
+macOS run:
+
+```bash
+make agent-verify-windows
+```
+
+It builds and vets every package for `windows/amd64`, which catches the failure
+mode that matters most here — Windows-only code that no other target compiles, so
+nothing else would tell you it is broken. It cannot run the code, so it says
+nothing about behaviour on a real machine, and it does not touch the MSI: that
+needs Windows and the WiX toolset (see
+[`scout/packaging/windows/README.md`](scout/packaging/windows/README.md)).
+
 ## Branches, commits, and PRs
 
 - Work on a feature branch; keep changes commit-sized and focused.

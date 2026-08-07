@@ -9,10 +9,10 @@ from app.intelligence.nvd import CveData
 from app.models.cve import CveProductIndex, CveRecord
 from app.models.enums import ServiceState, ServiceTransport, Severity
 from app.services.cve_correlation import (
-    _best_cvss,
-    _severity_from_score,
+    best_cvss,
     correlate_hosts,
     lookup_cves_by_product,
+    severity_from_score,
 )
 from app.services.intelligence import ingest_nvd
 from app.services.nmap_parser import ParsedHost, ParsedService
@@ -72,18 +72,18 @@ def test_products_from_cpe_matches() -> None:
     assert products_from_cpe_matches(matches) == {"http_server", "linux_kernel"}
 
 
-def test_severity_from_score() -> None:
-    assert _severity_from_score(9.8) is Severity.CRITICAL
-    assert _severity_from_score(7.5) is Severity.HIGH
-    assert _severity_from_score(5.0) is Severity.MEDIUM
-    assert _severity_from_score(2.0) is Severity.LOW
-    assert _severity_from_score(0.0) is Severity.INFO
-    assert _severity_from_score(None) is Severity.INFO
+def testseverity_from_score() -> None:
+    assert severity_from_score(9.8) is Severity.CRITICAL
+    assert severity_from_score(7.5) is Severity.HIGH
+    assert severity_from_score(5.0) is Severity.MEDIUM
+    assert severity_from_score(2.0) is Severity.LOW
+    assert severity_from_score(0.0) is Severity.INFO
+    assert severity_from_score(None) is Severity.INFO
 
 
-def test_best_cvss_prefers_v3_then_v4_then_v2() -> None:
+def testbest_cvss_prefers_v3_then_v4_then_v2() -> None:
     only_v2 = CveRecord(cve_id="x", cvss_v2_json={"baseScore": 5.0, "vectorString": "AV:N"})
-    score, vector = _best_cvss(only_v2)
+    score, vector = best_cvss(only_v2)
     assert score == 5.0 and vector == "AV:N"
 
     v3_wins = CveRecord(
@@ -91,7 +91,7 @@ def test_best_cvss_prefers_v3_then_v4_then_v2() -> None:
         cvss_v2_json={"baseScore": 5.0},
         cvss_v3_json={"baseScore": 9.1},
     )
-    assert _best_cvss(v3_wins)[0] == 9.1
+    assert best_cvss(v3_wins)[0] == 9.1
 
 
 async def test_lookup_cves_by_product(db_session: AsyncSession) -> None:

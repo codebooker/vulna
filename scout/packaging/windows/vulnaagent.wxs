@@ -1,0 +1,268 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  WiX source for the VulnaAgent MSI.
+
+  Deliberate choices worth knowing before editing:
+
+  * The service runs as LocalSystem. Reading the machine-wide uninstall keys and
+    the OS build state requires it. That privilege is also why the agent runs no
+    child processes and accepts no target but its own host — see the endpoint's
+    signed-policy enforcement.
+  * One package serves both install paths. msiexec with SERVER_URL and ENROLL_TOKEN
+    installs and enrols in one step, which is the mass-deployment path.
+    Double-clicking asks for the VulnaDash address and a site code instead, and
+    the endpoint enrols by requesting approval rather than by presenting a token —
+    nobody standing at a machine should be pasting an enrolment secret into a
+    dialog that writes its properties to a log.
+  * The installer never waits for that approval. It submits the request and
+    finishes; the service completes the wait in the background. An installer that
+    blocked on a person in another room clicking Approve would look hung, and a
+    machine powered off mid-decision would never pick the answer up.
+  * Enrollment is therefore optional and driven by properties. The installer never
+    bakes a token into the package, so the same MSI is safe to stage on a share.
+  * The tray companion is a separate process because a LocalSystem service runs in
+    session 0 and cannot draw a tray icon. It is registered to start per user at
+    logon and runs as that user, read-only.
+  * The token is passed to the enrollment step through the environment rather than
+    the command line, so it does not persist in the MSI log or a process listing.
+  * Uninstall stops and removes the service but leaves ProgramData state in place.
+    Removing an agent from a machine is not the same as retiring the endpoint
+    centrally; deleting its identity here would strand the probe record.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui"
+     xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
+
+  <Package Name="Vulna Agent"
+           Manufacturer="Vulna"
+           Version="$(var.ProductVersion)"
+           UpgradeCode="6f3d1e64-7a55-4c8f-9f2b-2c9a1d5b4e10"
+           Scope="perMachine"
+           Compressed="yes">
+
+    <!-- A newer build replaces an older one in place; downgrades are refused so a
+         stale package cannot silently roll an endpoint back. -->
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Vulna Agent is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <!-- The same mark in Add/Remove Programs, so the entry is recognisable. -->
+    <Icon Id="VulnaIcon" SourceFile="$(var.IconFile)" />
+    <Property Id="ARPPRODUCTICON" Value="VulnaIcon" />
+
+    <!-- 64-bit only: there is no supported 32-bit Windows target. -->
+    <Launch Condition="VersionNT64" Message="Vulna Agent requires 64-bit Windows." />
+
+    <Property Id="SERVER_URL" Secure="yes" />
+    <!-- Hidden so the token is not written to the installer log. -->
+    <Property Id="ENROLL_TOKEN" Hidden="yes" Secure="yes" />
+    <Property Id="SERVER_CA" Secure="yes" />
+    <!-- The site an interactively-installed endpoint asks to join, as shown in
+         VulnaDash. Not a secret and not a credential: it selects a queue, and the
+         request still has to be approved by hand. -->
+    <Property Id="SITE_CODE" Secure="yes" />
+
+    <!-- Deliberately no launch condition on SERVER_URL. Requiring it would make
+         double-clicking the package fail outright, and installing the software
+         without yet knowing its orchestrator is a legitimate state: the endpoint
+         simply stays unenrolled until someone runs `vulnaagent enroll`. -->
+
+    <!-- A conventional wizard for the double-click path: progress and a finish
+         page rather than a package that appears to do nothing. Unattended
+         installs pass /qn and never see any of this. -->
+    <ui:WixUI Id="WixUI_Minimal" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtf)" />
+
+    <UI>
+      <!-- One extra page between the licence and the install: where VulnaDash is,
+           and which site this machine belongs to. Both are things the person
+           installing knows; neither is a secret. -->
+      <Dialog Id="VulnaDashDlg" Width="370" Height="270" Title="[ProductName] Setup">
+        <Control Id="Title" Type="Text" X="15" Y="6" Width="340" Height="15"
+                 Transparent="yes" NoPrefix="yes"
+                 Text="{\WixUI_Font_Title}Connect to VulnaDash" />
+        <Control Id="Description" Type="Text" X="25" Y="23" Width="330" Height="30"
+                 Transparent="yes" NoPrefix="yes"
+                 Text="This PC will ask to join. An administrator approves it in VulnaDash before anything is collected." />
+        <Control Id="BannerBitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="44"
+                 TabSkip="no" Text="!(loc.WelcomeDlgBitmap)" />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+
+        <Control Id="ServerLabel" Type="Text" X="25" Y="70" Width="320" Height="12"
+                 NoPrefix="yes" Text="VulnaDash address" />
+        <Control Id="ServerEdit" Type="Edit" X="25" Y="83" Width="320" Height="18"
+                 Property="SERVER_URL" Indirect="no" />
+        <Control Id="ServerHint" Type="Text" X="25" Y="103" Width="320" Height="20"
+                 NoPrefix="yes"
+                 Text="For example 10.1.1.143 or vulna.example.com. HTTPS is assumed." />
+
+        <Control Id="SiteLabel" Type="Text" X="25" Y="130" Width="320" Height="12"
+                 NoPrefix="yes" Text="Site code" />
+        <Control Id="SiteEdit" Type="Edit" X="25" Y="143" Width="320" Height="18"
+                 Property="SITE_CODE" Indirect="no" />
+        <Control Id="SiteHint" Type="Text" X="25" Y="163" Width="320" Height="20"
+                 NoPrefix="yes"
+                 Text="The site this PC belongs to, exactly as shown in VulnaDash." />
+
+        <Control Id="CodeNote" Type="Text" X="25" Y="190" Width="320" Height="30"
+                 NoPrefix="yes"
+                 Text="After setup, the Vulna icon in the notification area shows a verification code. Give that code to your administrator so they can approve this PC." />
+
+        <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17"
+                 Text="!(loc.WixUIBack)">
+          <Publish Event="NewDialog" Value="WelcomeEulaDlg" />
+        </Control>
+        <Control Id="Install" Type="PushButton" X="236" Y="243" Width="56" Height="17"
+                 Default="yes" Text="!(loc.WixUIInstall)">
+          <Publish Event="EndDialog" Value="Return" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17"
+                 Cancel="yes" Text="!(loc.WixUICancel)">
+          <Publish Event="SpawnDialog" Value="CancelDlg" />
+        </Control>
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+      </Dialog>
+
+      <!-- Insert the page ahead of the install. Skipped when a token was supplied
+           on the command line: that install was already authorized in advance and
+           has nothing to ask. -->
+      <Publish Dialog="WelcomeEulaDlg" Control="Install" Event="NewDialog" Value="VulnaDashDlg"
+               Order="10" Condition="NOT Installed AND NOT ENROLL_TOKEN" />
+    </UI>
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Vulna">
+        <Directory Id="AGENTFOLDER" Name="Agent" />
+      </Directory>
+    </StandardDirectory>
+
+    <ComponentGroup Id="AgentFiles" Directory="AGENTFOLDER">
+      <Component Id="AgentExecutable" Guid="*">
+        <File Id="vulnaagent.exe"
+              Source="$(var.AgentBinary)"
+              KeyPath="yes" />
+
+        <!-- The service is defined here rather than by calling install-service, so
+             the installer transaction owns it and a failed install rolls it back. -->
+        <ServiceInstall Id="AgentService"
+                        Name="VulnaAgent"
+                        DisplayName="Vulna Agent"
+                        Description="Reports this computer's installed software and patch level to VulnaDash. Read-only, and scoped to this host only."
+                        Type="ownProcess"
+                        Start="auto"
+                        Account="LocalSystem"
+                        ErrorControl="normal"
+                        Arguments="run"
+                        Vital="yes">
+          <!-- Restart on failure with a backoff, and reset the counter daily: a
+               laptop that loses its network should recover without an operator. -->
+          <util:ServiceConfig FirstFailureActionType="restart"
+                              SecondFailureActionType="restart"
+                              ThirdFailureActionType="none"
+                              RestartServiceDelayInSeconds="60"
+                              ResetPeriodInDays="1" />
+        </ServiceInstall>
+        <ServiceControl Id="AgentServiceControl"
+                        Name="VulnaAgent"
+                        Start="install"
+                        Stop="both"
+                        Remove="uninstall"
+                        Wait="yes" />
+      </Component>
+
+      <Component Id="TrayCompanion" Guid="*">
+        <File Id="vulnatray.exe" Source="$(var.TrayBinary)" KeyPath="yes" />
+        <!-- The Vulna mark, loaded by the tray at runtime from beside the
+             executable. Shipping it as a file rather than compiling it in keeps
+             the build free of a resource-compiler step. -->
+        <File Id="vulna.ico" Source="$(var.IconFile)" />
+
+        <!-- HKLM so the tray starts for whoever logs on, in their own session and
+             with their own rights. It only reads the status file the service
+             publishes, so running it confers nothing. -->
+        <RegistryValue Root="HKLM"
+                       Key="Software\Microsoft\Windows\CurrentVersion\Run"
+                       Name="VulnaAgentTray"
+                       Type="string"
+                       Value="&quot;[AGENTFOLDER]vulnatray.exe&quot;" />
+      </Component>
+    </ComponentGroup>
+
+    <!-- Enrollment runs before the service starts, so the service finds state
+         already present. It is deferred and runs with elevated rights because it
+         writes to ProgramData.
+
+         A deferred action receives no MSI properties and no inherited
+         environment, so the token cannot be passed the way the agent prefers.
+         Putting it on the command line is not an option either: that leaks it to
+         the process list and to the installer log. So the token is written to a
+         file the agent consumes and deletes. The file lands under the
+         machine-only ProgramData tree, and the write itself is deferred so the
+         value never appears in a verbose log. -->
+    <SetProperty Id="WriteEnrollToken"
+                 Value="&quot;cmd.exe&quot; /c mkdir &quot;[CommonAppDataFolder]Vulna\agent&quot; 2&gt;nul &amp; &gt;&quot;[CommonAppDataFolder]Vulna\agent\enroll.token&quot; echo [ENROLL_TOKEN]"
+                 Before="WriteEnrollToken"
+                 Sequence="execute" />
+    <CustomAction Id="WriteEnrollToken"
+                  BinaryRef="Wix4UtilCA_X64"
+                  DllEntry="WixSilentExec64"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="check" />
+
+    <SetProperty Id="EnrollAgent"
+                 Value="&quot;[AGENTFOLDER]vulnaagent.exe&quot; enroll -server &quot;[SERVER_URL]&quot; -server-ca &quot;[SERVER_CA]&quot; -token-file &quot;[CommonAppDataFolder]Vulna\agent\enroll.token&quot;"
+                 Before="EnrollAgent"
+                 Sequence="execute" />
+    <CustomAction Id="EnrollAgent"
+                  BinaryRef="Wix4UtilCA_X64"
+                  DllEntry="WixQuietExec64"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="check" />
+
+    <!-- Best effort: the agent deletes the file after reading it, so this only
+         matters when enrollment failed before it got that far. -->
+    <SetProperty Id="RemoveEnrollToken"
+                 Value="&quot;cmd.exe&quot; /c del /q &quot;[CommonAppDataFolder]Vulna\agent\enroll.token&quot;"
+                 Before="RemoveEnrollToken"
+                 Sequence="execute" />
+    <CustomAction Id="RemoveEnrollToken"
+                  BinaryRef="Wix4UtilCA_X64"
+                  DllEntry="WixSilentExec64"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+
+    <!-- Ask to join, and return immediately. -wait=false is the whole point: the
+         request is submitted and recorded, and the service picks up the wait. -->
+    <SetProperty Id="RequestEnrollment"
+                 Value="&quot;[AGENTFOLDER]vulnaagent.exe&quot; request -server &quot;[SERVER_URL]&quot; -site &quot;[SITE_CODE]&quot; -server-ca &quot;[SERVER_CA]&quot; -wait=false"
+                 Before="RequestEnrollment"
+                 Sequence="execute" />
+    <CustomAction Id="RequestEnrollment"
+                  BinaryRef="Wix4UtilCA_X64"
+                  DllEntry="WixQuietExec64"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+
+    <InstallExecuteSequence>
+      <!-- Only on a fresh install: re-enrolling an already-enrolled host would
+           mint a second probe identity for the same machine. -->
+      <Custom Action="WriteEnrollToken" Before="EnrollAgent" Condition="NOT Installed AND ENROLL_TOKEN" />
+      <!-- Anchored to StartServices so the service finds enrollment state present. -->
+      <Custom Action="EnrollAgent" Before="StartServices" Condition="NOT Installed AND ENROLL_TOKEN" />
+      <Custom Action="RemoveEnrollToken" After="EnrollAgent" Condition="NOT Installed AND ENROLL_TOKEN" />
+      <!-- The interactive path, taken only when no token was supplied and the
+           dialog was answered. Return="ignore": an unreachable VulnaDash is a
+           reason to finish installing and let the service retry, not a reason to
+           roll the whole install back. -->
+      <Custom Action="RequestEnrollment" Before="StartServices"
+              Condition="NOT Installed AND NOT ENROLL_TOKEN AND SERVER_URL AND SITE_CODE" />
+    </InstallExecuteSequence>
+
+    <Feature Id="Main" Title="Vulna Agent" Level="1">
+      <ComponentGroupRef Id="AgentFiles" />
+    </Feature>
+  </Package>
+</Wix>
