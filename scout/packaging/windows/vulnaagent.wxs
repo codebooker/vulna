@@ -66,68 +66,113 @@
          without yet knowing its orchestrator is a legitimate state: the endpoint
          simply stays unenrolled until someone runs `vulnaagent enroll`. -->
 
-    <!-- A conventional wizard for the double-click path: progress and a finish
-         page rather than a package that appears to do nothing. Unattended
-         installs pass /qn and never see any of this. -->
-    <ui:WixUI Id="WixUI_Minimal" />
-    <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtf)" />
+    <!-- A conventional wizard for the double-click path. Unattended installs pass
+         /qn and never see any of this.
 
+         This is a custom dialog set rather than WixUI_Minimal, and the reason is
+         load-bearing. WixUI_Minimal's single WelcomeEulaDlg ends the dialog
+         sequence directly from its install button (EndDialog, at implicit order
+         2), so a page published after it never runs — the installer would look
+         correct, ask nothing, and silently install an endpoint that never enrols.
+         Chaining through dialogs that navigate with NewDialog keeps the insertion
+         point real. -->
     <UI>
-      <!-- One extra page between the licence and the install: where VulnaDash is,
-           and which site this machine belongs to. Both are things the person
-           installing knows; neither is a secret. -->
-      <Dialog Id="VulnaDashDlg" Width="370" Height="270" Title="[ProductName] Setup">
-        <Control Id="Title" Type="Text" X="15" Y="6" Width="340" Height="15"
-                 Transparent="yes" NoPrefix="yes"
-                 Text="{\WixUI_Font_Title}Connect to VulnaDash" />
-        <Control Id="Description" Type="Text" X="25" Y="23" Width="330" Height="30"
-                 Transparent="yes" NoPrefix="yes"
-                 Text="This PC will ask to join. An administrator approves it in VulnaDash before anything is collected." />
+      <TextStyle Id="WixUI_Font_Normal" FaceName="Tahoma" Size="8" />
+      <TextStyle Id="WixUI_Font_Bigger" FaceName="Tahoma" Size="12" />
+      <TextStyle Id="WixUI_Font_Title" FaceName="Tahoma" Size="9" Bold="yes" />
+      <Property Id="DefaultUIFont" Value="WixUI_Font_Normal" />
+
+      <DialogRef Id="ErrorDlg" />
+      <DialogRef Id="FatalError" />
+      <DialogRef Id="FilesInUse" />
+      <DialogRef Id="MsiRMFilesInUse" />
+      <DialogRef Id="PrepareDlg" />
+      <DialogRef Id="ProgressDlg" />
+      <DialogRef Id="ResumeDlg" />
+      <DialogRef Id="UserExit" />
+
+      <!-- Where VulnaDash is, and which site this machine belongs to. Both are
+           things the person installing knows; neither is a secret, which is the
+           whole reason this page can exist at all. An enrolment token could not be
+           collected here — installer properties are written to the MSI log. -->
+      <Dialog Id="VulnaDashDlg" Width="370" Height="270" Title="!(loc.InstallDirDlg_Title)">
         <Control Id="BannerBitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="44"
-                 TabSkip="no" Text="!(loc.WelcomeDlgBitmap)" />
-        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+                 TabSkip="no" Text="WixUI_Bmp_Banner" />
+        <Control Id="Title" Type="Text" X="15" Y="6" Width="200" Height="15"
+                 Transparent="yes" NoPrefix="yes" Text="{\WixUI_Font_Title}Connect to VulnaDash" />
+        <Control Id="Description" Type="Text" X="25" Y="23" Width="280" Height="15"
+                 Transparent="yes" NoPrefix="yes"
+                 Text="This PC will ask to join. An administrator approves it before anything is collected." />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="373" Height="0" />
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="373" Height="0" />
 
-        <Control Id="ServerLabel" Type="Text" X="25" Y="70" Width="320" Height="12"
+        <Control Id="ServerLabel" Type="Text" X="20" Y="60" Width="330" Height="12"
                  NoPrefix="yes" Text="VulnaDash address" />
-        <Control Id="ServerEdit" Type="Edit" X="25" Y="83" Width="320" Height="18"
+        <Control Id="ServerEdit" Type="Edit" X="20" Y="73" Width="330" Height="18"
                  Property="SERVER_URL" Indirect="no" />
-        <Control Id="ServerHint" Type="Text" X="25" Y="103" Width="320" Height="20"
+        <Control Id="ServerHint" Type="Text" X="20" Y="94" Width="330" Height="20"
                  NoPrefix="yes"
-                 Text="For example 10.1.1.143 or vulna.example.com. HTTPS is assumed." />
+                 Text="For example 10.1.1.143:8443. Endpoints use port 8443, not 443. HTTPS is assumed." />
 
-        <Control Id="SiteLabel" Type="Text" X="25" Y="130" Width="320" Height="12"
+        <Control Id="SiteLabel" Type="Text" X="20" Y="122" Width="330" Height="12"
                  NoPrefix="yes" Text="Site code" />
-        <Control Id="SiteEdit" Type="Edit" X="25" Y="143" Width="320" Height="18"
+        <Control Id="SiteEdit" Type="Edit" X="20" Y="135" Width="330" Height="18"
                  Property="SITE_CODE" Indirect="no" />
-        <Control Id="SiteHint" Type="Text" X="25" Y="163" Width="320" Height="20"
-                 NoPrefix="yes"
-                 Text="The site this PC belongs to, exactly as shown in VulnaDash." />
+        <Control Id="SiteHint" Type="Text" X="20" Y="156" Width="330" Height="20"
+                 NoPrefix="yes" Text="The site this PC belongs to, exactly as shown in VulnaDash." />
 
-        <Control Id="CodeNote" Type="Text" X="25" Y="190" Width="320" Height="30"
+        <!-- Leaving both blank is allowed on purpose: it installs the software
+             without enrolling, which is a legitimate state and matches the
+             deliberate absence of a launch condition on SERVER_URL. -->
+        <Control Id="CodeNote" Type="Text" X="20" Y="186" Width="330" Height="40"
                  NoPrefix="yes"
-                 Text="After setup, the Vulna icon in the notification area shows a verification code. Give that code to your administrator so they can approve this PC." />
+                 Text="After setup, the Vulna icon in the notification area shows a verification code. Give that code to your administrator so they can approve this PC. Leave both boxes empty to install without enrolling." />
 
         <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17"
                  Text="!(loc.WixUIBack)">
-          <Publish Event="NewDialog" Value="WelcomeEulaDlg" />
+          <Publish Event="NewDialog" Value="LicenseAgreementDlg" />
         </Control>
-        <Control Id="Install" Type="PushButton" X="236" Y="243" Width="56" Height="17"
-                 Default="yes" Text="!(loc.WixUIInstall)">
-          <Publish Event="EndDialog" Value="Return" />
+        <Control Id="Next" Type="PushButton" X="236" Y="243" Width="56" Height="17"
+                 Default="yes" Text="!(loc.WixUINext)">
+          <Publish Event="NewDialog" Value="VerifyReadyDlg" />
         </Control>
         <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17"
                  Cancel="yes" Text="!(loc.WixUICancel)">
           <Publish Event="SpawnDialog" Value="CancelDlg" />
         </Control>
-        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
       </Dialog>
 
-      <!-- Insert the page ahead of the install. Skipped when a token was supplied
-           on the command line: that install was already authorized in advance and
-           has nothing to ask. -->
-      <Publish Dialog="WelcomeEulaDlg" Control="Install" Event="NewDialog" Value="VulnaDashDlg"
-               Order="10" Condition="NOT Installed AND NOT ENROLL_TOKEN" />
+      <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return" Order="999" />
+
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="LicenseAgreementDlg"
+               Condition="NOT Installed" />
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg"
+               Condition="Installed AND PATCH" />
+
+      <Publish Dialog="LicenseAgreementDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" />
+      <!-- A token means an administrator already authorized this install, so there
+           is nothing to ask and the page is skipped. -->
+      <Publish Dialog="LicenseAgreementDlg" Control="Next" Event="NewDialog" Value="VulnaDashDlg"
+               Order="1" Condition="LicenseAccepted = &quot;1&quot; AND NOT ENROLL_TOKEN" />
+      <Publish Dialog="LicenseAgreementDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg"
+               Order="2" Condition="LicenseAccepted = &quot;1&quot; AND ENROLL_TOKEN" />
+
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="VulnaDashDlg"
+               Order="1" Condition="NOT Installed AND NOT ENROLL_TOKEN" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="LicenseAgreementDlg"
+               Order="2" Condition="NOT Installed AND ENROLL_TOKEN" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="MaintenanceTypeDlg"
+               Order="3" Condition="Installed AND NOT PATCH" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg"
+               Order="4" Condition="Installed AND PATCH" />
+
+      <Publish Dialog="MaintenanceWelcomeDlg" Control="Next" Event="NewDialog" Value="MaintenanceTypeDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RepairButton" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RemoveButton" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="Back" Event="NewDialog" Value="MaintenanceWelcomeDlg" />
     </UI>
+    <UIRef Id="WixUI_Common" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtf)" />
 
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="Vulna">

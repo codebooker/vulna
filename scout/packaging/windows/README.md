@@ -8,6 +8,13 @@ Builds the MSI that installs VulnaAgent as a Windows service.
 > `VulnaDashDlg` wizard page, whose control layout has never been rendered. Treat a
 > first MSI build as unverified until it has installed, enrolled, reported
 > inventory, and uninstalled cleanly on a real image.
+>
+> The wizard is a custom dialog set rather than `WixUI_Minimal`, and that is not a
+> style preference. `WixUI_Minimal` ends its sequence directly from the welcome
+> dialog's install button, so a page published after it never runs — the installer
+> would look correct, ask nothing, and quietly install an endpoint that never
+> enrols. Anything that reintroduces that shape will fail silently rather than
+> loudly, so check the dialog actually appears when changing this file.
 
 ## Requirements
 
