@@ -1,0 +1,134 @@
+name: agent-msi
+
+# Builds the VulnaAgent MSI on a Windows runner and publishes it as an artifact.
+#
+# This exists because the MSI cannot be produced anywhere else. WiX compiles and
+# links on Linux and macOS, but binding an MSI calls into Windows' native msi.dll,
+# so a developer on any other platform can validate the authoring and still never
+# see a package. Without this job, "does the installer build" is answered by hand,
+# on someone's VM, after the fact.
+#
+# Deliberately not a required check: it is slower than the rest and the agent is
+# pre-release. It runs on demand, and on pull requests that touch the packaging or
+# the endpoint binaries it produces.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Product version in MSI form (major.minor.build)"
+        required: false
+        default: "0.1.0"
+  pull_request:
+    paths:
+      - "scout/packaging/windows/**"
+      - "scout/cmd/vulnaagent/**"
+      - "scout/cmd/vulnatray/**"
+      - "scout/internal/hostagent/**"
+      - "scout/internal/traymenu/**"
+      - ".github/workflows/agent-msi.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  msi:
+    name: agent-msi
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: "1.26"
+          cache-dependency-path: scout/go.sum
+
+      - name: Install WiX
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version 4.0.6
+          wix extension add -g WixToolset.Util.wixext/4.0.6
+          wix extension add -g WixToolset.UI.wixext/4.0.6
+          wix --version
+
+      - name: Build the MSI
+        shell: pwsh
+        working-directory: scout/packaging/windows
+        run: |
+          $version = '${{ inputs.version }}'
+          if (-not $version) { $version = '0.1.0' }
+          ./build.ps1 -Version $version -Architecture amd64
+
+      # The package is unsigned, so it is a test artifact and nothing more. Saying
+      # so in the artifact name is cheaper than hoping nobody deploys it.
+      - name: Publish the unsigned package
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: VulnaAgent-msi-unsigned-amd64
+          path: |
+            scout/bin/*.msi
+            scout/bin/vulnaagent-windows-amd64.exe
+            scout/bin/vulnatray-windows-amd64.exe
+          if-no-files-found: error
+          retention-days: 14
+
+      # A built MSI proves the authoring links; it does not prove the installer
+      # does anything. Installing it here catches the failures that only appear
+      # once Windows Installer executes the package — a broken custom action, a
+      # service that will not register, a component rule violation.
+      - name: Install, verify, and uninstall
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $msi = (Get-ChildItem scout/bin/*.msi | Select-Object -First 1).FullName
+          Write-Host "Installing $msi"
+
+          # No SERVER_URL and no ENROLL_TOKEN: the endpoint should install and
+          # simply stay unenrolled, which is the documented no-orchestrator state.
+          $log = Join-Path $env:RUNNER_TEMP 'install.log'
+          $p = Start-Process msiexec.exe -Wait -PassThru -ArgumentList @('/i', "`"$msi`"", '/qn', '/l*v', "`"$log`"")
+          if ($p.ExitCode -ne 0) {
+            Get-Content $log -Tail 80
+            throw "install failed with exit code $($p.ExitCode)"
+          }
+
+          # Show what landed before asserting anything about it. A bare "file not
+          # found" from a package that reported success is not a diagnosis.
+          Write-Host '--- installed tree ---'
+          Get-ChildItem 'C:\Program Files\Vulna' -Recurse -ErrorAction SilentlyContinue |
+            ForEach-Object { Write-Host "  $($_.FullName)" }
+          Write-Host '--- end tree ---'
+
+          $agent = 'C:\Program Files\Vulna\Agent\vulnaagent.exe'
+          foreach ($f in @($agent, 'C:\Program Files\Vulna\Agent\vulnatray.exe', 'C:\Program Files\Vulna\Agent\vulna.ico')) {
+            if (-not (Test-Path -LiteralPath $f)) { throw "missing after install: $f" }
+          }
+
+          $svc = Get-Service VulnaAgent -ErrorAction SilentlyContinue
+          if (-not $svc) { throw 'the VulnaAgent service was not registered' }
+          Write-Host "service status: $($svc.Status), start type: $($svc.StartType)"
+
+          # The agent must run and report honestly with nothing configured.
+          & $agent version
+          & $agent status
+
+          $uninstallLog = Join-Path $env:RUNNER_TEMP 'uninstall.log'
+          $p = Start-Process msiexec.exe -Wait -PassThru -ArgumentList @('/x', "`"$msi`"", '/qn', '/l*v', "`"$uninstallLog`"")
+          if ($p.ExitCode -ne 0) {
+            Get-Content $uninstallLog -Tail 80
+            throw "uninstall failed with exit code $($p.ExitCode)"
+          }
+          if (Get-Service VulnaAgent -ErrorAction SilentlyContinue) {
+            throw 'the service survived uninstall'
+          }
+          # Uninstall deliberately leaves ProgramData alone: removing the software
+          # is not the same as retiring the endpoint centrally.
+          Write-Host 'install and uninstall completed cleanly'
+
+      - name: Keep the installer logs on failure
+        if: failure()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: msi-install-logs
+          path: ${{ runner.temp }}/*.log
+          if-no-files-found: ignore
