@@ -182,7 +182,14 @@
 
     <ComponentGroup Id="AgentFiles" Directory="AGENTFOLDER">
       <Component Id="AgentExecutable" Guid="*">
+        <!-- Name is explicit because WiX otherwise takes the installed filename
+             from the source path, and the build produces per-architecture names
+             like vulnaagent-windows-amd64.exe. Everything that refers to this
+             binary — the tray's autostart entry, the enrolment custom actions, the
+             documentation — uses the stable name, and those references fail
+             silently when they point at a file that is not there. -->
         <File Id="vulnaagent.exe"
+              Name="vulnaagent.exe"
               Source="$(var.AgentBinary)"
               KeyPath="yes" />
 
@@ -215,7 +222,7 @@
       </Component>
 
       <Component Id="TrayCompanion" Guid="*">
-        <File Id="vulnatray.exe" Source="$(var.TrayBinary)" KeyPath="yes" />
+        <File Id="vulnatray.exe" Name="vulnatray.exe" Source="$(var.TrayBinary)" KeyPath="yes" />
 
         <!-- HKLM so the tray starts for whoever logs on, in their own session and
              with their own rights. It only reads the status file the service
@@ -236,7 +243,7 @@
         <!-- The Vulna mark, loaded by the tray at runtime from beside the
              executable. Shipping it as a file rather than compiling it in keeps
              the build free of a resource-compiler step. -->
-        <File Id="vulna.ico" Source="$(var.IconFile)" KeyPath="yes" />
+        <File Id="vulna.ico" Name="vulna.ico" Source="$(var.IconFile)" KeyPath="yes" />
       </Component>
     </ComponentGroup>
 
